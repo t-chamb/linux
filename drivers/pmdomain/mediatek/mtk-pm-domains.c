@@ -1454,6 +1454,31 @@ static int scpsys_probe(struct platform_device *pdev)
 		if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
 			continue;
 
+		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL &&
+		    scpsys_domain_is_on(pd)) {
+			/*
+			 * The bootloader left this domain on, possibly with
+			 * hardware running in it (its display pipeline, in
+			 * MM). Re-running the power sequence resets that
+			 * hardware, so only take the references the power-off
+			 * path expects: regulator and clocks.
+			 */
+			dev_info(dev, "%s: already on, not re-running its power sequence\n",
+				 pd->genpd.name);
+			ret = scpsys_regulator_enable(pd->supply);
+			if (!ret)
+				ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+			if (!ret)
+				ret = clk_bulk_prepare_enable(pd->num_subsys_clks,
+							      pd->subsys_clks);
+			if (ret < 0) {
+				dev_err(dev, "%s: failed to take over domain: %d\n",
+					pd->genpd.name, ret);
+				goto err_cleanup_domains;
+			}
+			continue;
+		}
+
 		ret = pd->genpd.power_on(&pd->genpd);
 		if (ret < 0) {
 			dev_err(dev, "%s: failed to power on domain: %d\n",
