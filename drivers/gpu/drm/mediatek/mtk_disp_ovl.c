@@ -9,6 +9,7 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -24,6 +25,7 @@
 #define OVL_FME_CPL_INT					BIT(1)
 #define DISP_REG_OVL_INTSTA			0x0008
 #define DISP_REG_OVL_EN				0x000c
+#define OVL_EN						BIT(0)
 #define DISP_REG_OVL_RST			0x0014
 #define DISP_REG_OVL_ROI_SIZE			0x0020
 #define DISP_REG_OVL_DATAPATH_CON		0x0024
@@ -42,6 +44,9 @@
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
+#define DISP_REG_OVL_FLOW_CTRL_DBG		0x0240
+#define OVL_FLOW_CTRL_IDLE				BIT(0)
+#define OVL_FLOW_CTRL_WAIT_SOF				BIT(1)
 #define DISP_REG_OVL_CLRFMT_EXT			0x02d0
 #define OVL_CON_CLRFMT_BIT_DEPTH_MASK(n)		(GENMASK(1, 0) << (4 * (n)))
 #define OVL_CON_CLRFMT_BIT_DEPTH(depth, n)		((depth) << (4 * (n)))
@@ -165,6 +170,7 @@ struct mtk_disp_ovl {
 	const struct mtk_disp_ovl_data	*data;
 	void				(*vblank_cb)(void *data);
 	void				*vblank_cb_data;
+	bool				left_running;
 };
 
 static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
@@ -243,11 +249,48 @@ bool mtk_ovl_is_afbc_supported(struct device *dev)
 	return ovl->data->supports_afbc;
 }
 
+/*
+ * Stop an overlay the bootloader left running, the way the vendor's driver stops
+ * one: engine and layers off, then a reset, which is over when the engine reports
+ * idle. Until here the device was held active on the bootloader's behalf.
+ */
+static void mtk_ovl_take_over(struct device *dev, struct mtk_disp_ovl *ovl)
+{
+	unsigned int i;
+	u32 flow;
+
+	dev_dbg(dev, "taking over a running overlay (flow control %#x)\n",
+		readl(ovl->regs + DISP_REG_OVL_FLOW_CTRL_DBG));
+	writel(0x0, ovl->regs + DISP_REG_OVL_EN);
+	writel(0x0, ovl->regs + DISP_REG_OVL_SRC_CON);
+	for (i = 0; i < ovl->data->layer_nr; i++)
+		writel(0x0, ovl->regs + DISP_REG_OVL_RDMA_CTRL(i));
+
+	writel(0x1, ovl->regs + DISP_REG_OVL_RST);
+	writel(0x0, ovl->regs + DISP_REG_OVL_RST);
+	if (readl_poll_timeout(ovl->regs + DISP_REG_OVL_FLOW_CTRL_DBG, flow,
+			       flow & (OVL_FLOW_CTRL_IDLE | OVL_FLOW_CTRL_WAIT_SOF),
+			       10, 20000))
+		dev_warn(dev, "still busy after reset (flow control %#x)\n", flow);
+
+	ovl->left_running = false;
+	clk_disable_unprepare(ovl->clk);
+	pm_runtime_put(dev);
+}
+
 int mtk_ovl_clk_enable(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	int ret;
 
-	return clk_prepare_enable(ovl->clk);
+	ret = clk_prepare_enable(ovl->clk);
+	if (ret)
+		return ret;
+
+	if (ovl->left_running)
+		mtk_ovl_take_over(dev, ovl);
+
+	return 0;
 }
 
 void mtk_ovl_clk_disable(struct device *dev)
@@ -618,6 +661,7 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
+
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
@@ -655,8 +699,28 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 
+	/*
+	 * A running overlay reads its framebuffer through the SMI larb, but to
+	 * runtime PM the device is suspended, and the larb's clock stops as soon as
+	 * the last of its users has been probed. A read cut off like that never
+	 * completes, and the reset at the first modeset then leaves the overlay
+	 * dead. Keep the device, and with it the larb, active until the overlay has
+	 * been stopped.
+	 */
+	if (!clk_prepare_enable(priv->clk)) {
+		if (readl(priv->regs + DISP_REG_OVL_EN) & OVL_EN &&
+		    !pm_runtime_resume_and_get(dev))
+			priv->left_running = true;
+		else
+			clk_disable_unprepare(priv->clk);
+	}
+
 	ret = component_add(dev, &mtk_disp_ovl_component_ops);
 	if (ret) {
+		if (priv->left_running) {
+			clk_disable_unprepare(priv->clk);
+			pm_runtime_put(dev);
+		}
 		pm_runtime_disable(dev);
 		return dev_err_probe(dev, ret, "Failed to add component\n");
 	}
@@ -666,7 +730,13 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 static void mtk_disp_ovl_remove(struct platform_device *pdev)
 {
+	struct mtk_disp_ovl *priv = platform_get_drvdata(pdev);
+
 	component_del(&pdev->dev, &mtk_disp_ovl_component_ops);
+	if (priv->left_running) {
+		clk_disable_unprepare(priv->clk);
+		pm_runtime_put_sync(&pdev->dev);
+	}
 	pm_runtime_disable(&pdev->dev);
 }
 
