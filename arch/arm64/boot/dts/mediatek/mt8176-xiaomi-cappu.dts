@@ -1231,9 +1231,6 @@
  * backlight are on i2c2 and in the root node above.
  */
 &mmsys {
-	/* no CMDQ in this build: without this the GCE mailbox is a supplier that never probes */
-	/delete-property/ mboxes;
-
 	port {
 		#address-cells = <1>;
 		#size-cells = <0>;
