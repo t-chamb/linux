@@ -64,7 +64,7 @@
 
 struct scpsys_domain {
 	struct generic_pm_domain genpd;
-	/* found on at registration and left as the bootloader set it up */
+	/* bring-up: found on at registration and left as the bootloader set it up */
 	bool taken_over;
 	const struct scpsys_domain_data *data;
 	const struct scpsys_hwv_domain_data *hwv_data;
@@ -695,6 +695,10 @@ static int scpsys_modem_sec_power_on(bool on)
 	return 0;
 }
 
+
+/* cappu bring-up: report the step after which the display state changes */
+extern void cappu_mm_check(const char *what);
+#define CAPPU_STEP(step) do { char _w[64]; snprintf(_w, sizeof(_w), "%s power_on step %s", genpd->name, step); cappu_mm_check(_w); } while (0)
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
@@ -702,10 +706,12 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	int ret;
 
 	ret = scpsys_regulator_enable(pd->supply);
+	CAPPU_STEP("regulator");
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+	CAPPU_STEP("clks");
 	if (ret)
 		goto err_reg;
 
@@ -721,6 +727,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 		ret = scpsys_simple_pwrseq_on(pd);
 	else
 		ret = scpsys_ctl_pwrseq_on(pd);
+	CAPPU_STEP("pwrseq");
 
 	if (ret)
 		goto err_pwr_ack;
@@ -731,6 +738,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	 * need to enable after subsys clocks enable.
 	 */
 	ret = scpsys_bus_protect_disable(pd, BUS_PROT_IGNORE_SUBCLK);
+	CAPPU_STEP("bus_prot_1");
 	if (ret < 0)
 		goto err_pwr_ack;
 
@@ -749,11 +757,13 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	if (!MTK_SCPD_CAPS(pd, MTK_SCPD_SIMPLE_PWRSEQ) &&
 	    !MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_SECURE_PWRSEQ)) {
 		ret = scpsys_sram_enable(pd);
+	CAPPU_STEP("sram");
 		if (ret < 0)
 			goto err_disable_subsys_clks;
 	}
 
 	ret = scpsys_bus_protect_disable(pd, 0);
+	CAPPU_STEP("bus_prot_0");
 	if (ret < 0)
 		goto err_disable_sram;
 
@@ -1004,15 +1014,25 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 			dev_warn(scpsys->dev,
 				 "%pOF: A default off power domain has been ON\n", node);
 	} else if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL &&
+		   ({ u32 _s1, _s2, _c;
+		      regmap_read(scpsys->base, pd->data->pwr_sta_offs, &_s1);
+		      regmap_read(scpsys->base, pd->data->pwr_sta2nd_offs, &_s2);
+		      regmap_read(scpsys->base, pd->data->ctl_offs, &_c);
+		      dev_info(scpsys->dev, "%pOF: before power-on: PWR_STATUS %#x PWR_STATUS_2ND %#x PWR_CON %#x (mask %#x)\n",
+			       node, _s1, _s2, _c, pd->data->sta_mask);
+		      true; }) &&
 		   scpsys_domain_is_on(pd)) {
 		/*
-		 * The bootloader left this domain on, possibly with hardware running
-		 * in it (its display pipeline, in MM). Re-running the power sequence
-		 * resets that hardware, so only take the references the power-off
-		 * path expects: regulator and clocks.
+		 * Bring-up change (Mi Pad 3): the bootloader left this domain on, possibly
+		 * with hardware running in it (LK's display pipeline in MM). Re-running the
+		 * power sequence resets that hardware, so only take the references the
+		 * power-off path expects: regulator and clocks.
 		 */
-		dev_info(scpsys->dev, "%pOF: already on, not re-running its power sequence\n",
-			 node);
+		u32 con;
+
+		regmap_read(scpsys->base, pd->data->ctl_offs, &con);
+		dev_info(scpsys->dev, "%pOF: already on (PWR_CON %#x), not re-running its power sequence\n",
+			 node, con);
 		ret = scpsys_regulator_enable(pd->supply);
 		if (!ret)
 			ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
@@ -1131,8 +1151,8 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd)
 		/*
 		 * A probe deferral lands here. Leave a domain the bootloader left on
 		 * exactly as it is, references included: powering it off, or dropping
-		 * its clocks to zero, stops whatever runs in it. The next probe finds
-		 * it on and takes it over again.
+		 * its clocks to zero, stops whatever runs in it (LK's display, in MM).
+		 * The next probe finds it on and takes it over again.
 		 */
 		dev_info(scpsys->dev, "keeping '%s' on through the probe cleanup\n",
 			 pd->genpd.name);

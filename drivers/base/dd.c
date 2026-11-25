@@ -705,6 +705,13 @@ re_probe:
 	}
 
 	ret = call_driver_probe(dev, drv);
+	{
+		extern void cappu_mm_check(const char *what);
+		char what[96];
+
+		snprintf(what, sizeof(what), "probe of %s (%s) = %d", dev_name(dev), drv->name, ret);
+		cappu_mm_check(what);
+	}
 	if (ret) {
 		/*
 		 * If fw_devlink_best_effort is active (denoted by -EAGAIN), the

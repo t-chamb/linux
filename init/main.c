@@ -1417,6 +1417,13 @@ int __init_or_module do_one_initcall(initcall_t fn)
 
 	do_trace_initcall_start(fn);
 	ret = fn();
+	{
+		extern void cappu_mm_check(const char *what);
+		char what[96];
+
+		snprintf(what, sizeof(what), "initcall %ps", fn);
+		cappu_mm_check(what);
+	}
 	do_trace_initcall_finish(fn, ret);
 
 	msgbuf[0] = 0;
