@@ -92,9 +92,16 @@
 		 * the scanned-out framebuffer and the trusted OS. Overlap with LK's nodes only
 		 * costs an "OVERLAP DETECTED" message.
 		 */
-		lk-framebuffer@fcf00000 {
+		lk_framebuffer: lk-framebuffer@fcf00000 {
 			reg = <0 0xfcf00000 0 0x2b00000>;
 			no-map;
+			/*
+			 * OVL0 is reading this by physical address at handover. Keep it
+			 * mapped one-to-one in the display IOMMU, so that the overlay does
+			 * not fault from the moment its larb turns translation on until
+			 * the display driver gives it a buffer of its own.
+			 */
+			iommu-addresses = <&ovl0 0 0xfcf00000 0 0x2b00000>;
 		};
 
 		trusted-os@ffa00000 {
@@ -133,6 +140,23 @@
 			reg = <0 0x90000000 0 0x8f000>;
 			console-size = <0x10000>;
 			record-size = <0x1000>;
+		};
+	};
+
+	/*
+	 * Light behind the three keys below the panel: one GPIO, on or off (stock
+	 * "led_io" of the tps61158 node, driven as "button-backlight"). On while the
+	 * system runs, until something switches it with the display.
+	 */
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&key_light_pins>;
+
+		led-keys {
+			label = "button-backlight";
+			gpios = <&pio 11 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
 		};
 	};
 
@@ -310,45 +334,18 @@
 };
 
 /*
- * The SMI and M4U drivers are kept away from the display path for now. LK hands over
- * with OVL0 scanning out its framebuffer by physical address through larb0. Once the
- * larb driver probes, it runtime-suspends and gates the SMI clocks under that scanout,
- * and through the IOMMU the overlay's reads would fault. clk_ignore_unused does not
- * prevent the gating, because the gate is an explicit one.
- * Enabling the IOMMU, SMI common and larb0 is the next step: mediatek-drm needs the
- * IOMMU to scan out buffers that are not physically contiguous.
+ * SMI and M4U. mediatek-drm needs the IOMMU to scan out buffers that are not
+ * physically contiguous, which is what the GPU driver hands it (Vulkan presenting
+ * straight to the panel).
+ *
+ * All six larbs stay enabled, as in mt8173.dtsi: the IOMMU driver refuses to register
+ * if any device with an "iommus" property sits on a larb that is not there (-EINVAL
+ * from its probe_device), and the codec, camera and MDP nodes all have one.
+ *
+ * LK hands over with OVL0 reading its framebuffer by physical address through larb0.
+ * That buffer is mapped one-to-one for OVL0 (see lk_framebuffer), so translation can
+ * be switched on under the running overlay.
  */
-&iommu {
-	status = "disabled";
-};
-
-&smi_common {
-	status = "disabled";
-};
-
-&larb0 {
-	status = "disabled";
-};
-
-&larb1 {
-	status = "disabled";
-};
-
-&larb2 {
-	status = "disabled";
-};
-
-&larb3 {
-	status = "disabled";
-};
-
-&larb4 {
-	status = "disabled";
-};
-
-&larb5 {
-	status = "disabled";
-};
 
 /* PowerVR GX6250: needs powervr.exp_hw_support=1 and firmware rogue_4.40.2.51_v1.fw */
 &gpu {
@@ -434,7 +431,7 @@
 /* BCM4356 Bluetooth on UART1 (stock /dev/ttyMT1), H4 with RTS/CTS */
 &uart1 {
 	status = "okay";
-	/* TODO: RTS/CTS pin mux, taken from the stock uart1 pin states */
+	/* TODO stage 2: RTS/CTS pin mux, taken from the stock uart1 pin states */
 
 	bluetooth {
 		/* the Bluetooth core of the BCM4356 is a BCM4354A2 */
@@ -456,6 +453,26 @@
 	status = "okay";
 };
 
+/*
+ * High-speed PHY tuning, set here so that it does not depend on what ran before: the
+ * registers survive a warm reset, and the vendor kernel leaves VRT and TERM at 7 where
+ * a cold boot has 4.
+ *
+ * TERM is at its lowest for the receive side. On the one cable and host port (an Intel
+ * xHCI) this was measured with, some data does not get through in one piece: the
+ * controller hands the gadget truncated packets as if they were short ones (700, 230
+ * and 164 bytes in its trace for a transfer of 1700), most likely because the receiver
+ * takes a stuffed bit after a long unbalanced run for an end of packet. A 32-byte
+ * record of the system image (cc cc cc cc 39 29 9a e5 3d ba fe ea and twenty more
+ * 0xCC, repeated) costs about 0.7 s of link retries per 1.5 kB at TERM 4, 15 ms at 1,
+ * 10 ms at 0 (which the binding cannot express); ordinary data takes 0.1 ms. An
+ * improvement, not a cure: see the notes.
+ */
+&u2port0 {
+	mediatek,eye-vrt = <4>;
+	mediatek,eye-term = <1>;
+};
+
 &usb_host {
 	vusb33-supply = <&mt6397_vusb_reg>;
 	status = "okay";
@@ -474,9 +491,49 @@
 		compatible = "focaltech,ft5426";
 		reg = <0x38>;
 		interrupts-extended = <&pio 104 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_pins>;
 		reset-gpios = <&pio6397 12 GPIO_ACTIVE_LOW>;
+		/* stock: vtouch = VGP6 (3.3 V), vtouchio = VGP4 (1.8 V) */
+		vcc-supply = <&mt6397_vgp6_reg>;
+		iovcc-supply = <&mt6397_vgp4_reg>;
 		touchscreen-size-x = <1536>;
 		touchscreen-size-y = <2048>;
+
+		/*
+		 * The three keys printed below the panel. The controller reports a
+		 * finger on one as a contact at a fixed point outside the display:
+		 * y = 2108 and x = 90, 270 or 450 (the stock driver compares for
+		 * exactly these and sends MENU, HOME and BACK).
+		 */
+		touch-overlay {
+			key-recents {
+				label = "Recents";
+				x-origin = <60>;
+				x-size = <60>;
+				y-origin = <2088>;
+				y-size = <40>;
+				linux,code = <KEY_APPSELECT>;
+			};
+
+			key-home {
+				label = "Home";
+				x-origin = <240>;
+				x-size = <60>;
+				y-origin = <2088>;
+				y-size = <40>;
+				linux,code = <KEY_HOMEPAGE>;
+			};
+
+			key-back {
+				label = "Back";
+				x-origin = <420>;
+				x-size = <60>;
+				y-origin = <2088>;
+				y-size = <40>;
+				linux,code = <KEY_BACK>;
+			};
+		};
 	};
 };
 
@@ -716,7 +773,7 @@
 	clock-frequency = <400000>;
 
 	/*
-	 * TODO: RT5659 codec at 0x1b (irq GPIO36, reset GPIO33, 1.8 V enable GPIO34,
+	 * TODO stage 2: RT5659 codec at 0x1b (irq GPIO36, reset GPIO33, 1.8 V enable GPIO34,
 	 * LDO enable GPIO35), TFA98xx amplifiers at 0x34 and 0x37, and a machine driver for
 	 * the MT8173 AFE with this codec.
 	 */
@@ -736,6 +793,13 @@
 };
 
 &pio {
+	key_light_pins: key-light-pins {
+		pins-led {
+			pinmux = <MT8173_PIN_11_EINT11__FUNC_GPIO11>;
+			output-high;
+		};
+	};
+
 	/*
 	 * I2C pin states from the stock tree. LK only muxes the buses it uses itself (i2c1
 	 * and i2c2); without these, transfers on the others time out.
@@ -792,6 +856,14 @@
 	charger_pins: charger-pins {
 		pins-irq {
 			pinmux = <MT8173_PIN_105_MSDC2_CMD__FUNC_GPIO105>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	touch_pins: touch-pins {
+		pins-irq {
+			pinmux = <MT8173_PIN_104_MSDC2_CLK__FUNC_GPIO104>;
 			input-enable;
 			bias-pull-up;
 		};
@@ -1174,6 +1246,8 @@
 };
 
 &ovl0 {
+	memory-region = <&lk_framebuffer>;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
