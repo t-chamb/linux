@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
+#include <linux/input/touch-overlay.h>
 #include <linux/input/touchscreen.h>
 #include <linux/irq.h>
 #include <linux/kernel.h>
@@ -108,6 +109,7 @@ struct edt_reg_addr {
 struct edt_ft5x06_ts_data {
 	struct i2c_client *client;
 	struct input_dev *input;
+	struct list_head touch_overlay_list;
 	struct touchscreen_properties prop;
 	u16 num_x;
 	u16 num_y;
@@ -334,6 +336,26 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		if (id >= tsdata->max_support_points)
 			continue;
 
+		/*
+		 * Buttons outside the display that the controller reports as
+		 * contacts (a "touch-overlay" node describes them) become keys.
+		 * Their release is the contact going away: a lift-off in a slot
+		 * that is not a touch must leave the slot alone, or the frame
+		 * would count it as still in use.
+		 */
+		if (type != TOUCH_EVENT_UP) {
+			struct input_mt_pos pos = { .x = x, .y = y };
+
+			if (touch_overlay_process_contact(&tsdata->touch_overlay_list,
+							  tsdata->input, &pos, id))
+				continue;
+			x = pos.x;
+			y = pos.y;
+		} else if (!list_empty(&tsdata->touch_overlay_list) &&
+			   !input_mt_is_active(&tsdata->input->mt->slots[id])) {
+			continue;
+		}
+
 		input_mt_slot(tsdata->input, id);
 		if (input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
 					       type != TOUCH_EVENT_UP))
@@ -341,7 +363,10 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 					       x, y, true);
 	}
 
+	touch_overlay_sync_frame(&tsdata->touch_overlay_list, tsdata->input);
 	input_mt_report_pointer_emulation(tsdata->input, true);
+	/* the overlay tells a held button from a released one by the frame */
+	tsdata->input->mt->frame++;
 	input_sync(tsdata->input);
 
 out:
@@ -1299,6 +1324,11 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 			     0, tsdata->num_y * 64 - 1, 0, 0);
 
 	touchscreen_parse_properties(input, true, &tsdata->prop);
+
+	INIT_LIST_HEAD(&tsdata->touch_overlay_list);
+	error = touch_overlay_map(&tsdata->touch_overlay_list, input);
+	if (error)
+		return dev_err_probe(&client->dev, error, "touch overlay\n");
 
 	error = input_mt_init_slots(input, tsdata->max_support_points,
 				    INPUT_MT_DIRECT);
