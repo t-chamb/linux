@@ -193,6 +193,16 @@ static inline void validate_fs_switch(struct fs_struct *old_fs)
 	if (old_fs != userspace_init_fs)
 		return;
 	pr_warn("VFS: Pid 1 stopped sharing filesystem state\n");
+	/*
+	 * Mi Pad 3 bring-up, not for upstream: Android's init starts its property
+	 * service thread and then calls unshare(CLONE_NEWNS) from the main thread.
+	 * The property thread stays on the old fs_struct. With its root replaced by
+	 * nullfs it cannot open selinuxfs any more, refuses every property set, and
+	 * the boot stops in wait_for_coldboot_done. Keep the stale state, as kernels
+	 * before this check did; firmware loading from kthreads keeps working too.
+	 */
+	if (IS_ENABLED(CONFIG_ANDROID_BINDER_IPC_RUST))
+		return;
 	set_fs_root(userspace_init_fs, &init_fs.root);
 	set_fs_pwd(userspace_init_fs, &init_fs.root);
 }
