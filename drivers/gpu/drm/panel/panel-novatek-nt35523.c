@@ -75,6 +75,18 @@ static int nt35523_power_on(struct nt35523 *ctx)
 	}
 	msleep(26);
 
+	/*
+	 * The MediaTek host leaves its lanes at LP-00 until the first command goes out.
+	 * Send one that means nothing, so that the panel comes out of reset with the
+	 * links in the stop state (LP-11), as the vendor's host has them at this point.
+	 */
+	ret = mipi_dsi_dcs_nop(ctx->dsi);
+	if (ret < 0) {
+		dev_err(dev, "NOP before reset: %d\n", ret);
+		goto err_vsn;
+	}
+	usleep_range(1000, 2000);
+
 	nt35523_reset(ctx, 0);
 	msleep(12);
 	nt35523_reset(ctx, 1);
@@ -84,6 +96,8 @@ static int nt35523_power_on(struct nt35523 *ctx)
 
 	return 0;
 
+err_vsn:
+	regulator_disable(ctx->vsn);
 err_vsp:
 	regulator_disable(ctx->vsp);
 err_vddio:
@@ -160,7 +174,14 @@ static int nt35523_unprepare(struct drm_panel *panel)
  * 60.5 Hz out of it (measured: 16.52 ms per frame). In burst mode the link sets the
  * frame time, so the horizontal blanking here is chosen to give the MediaTek host
  * the same line time at the same lane rate: per link, 768 active pixels in a
- * 1055-pixel line at 131.67 MHz. Vertical timings are the vendor's.
+ * 1055-pixel line at 131.67 MHz.
+ *
+ * Vertical timings are the vendor's except for the front porch, 23 lines instead of
+ * 14: with the vendor's 2072 lines the mode is 60.23 Hz, and a rate even slightly
+ * above 60 Hz costs half the frame rate under Android. Its default policy allows
+ * render rates up to 60.00 Hz, a render rate has to be the refresh rate divided by a
+ * whole number, and so SurfaceFlinger ran everything at 30.12 Hz. 2081 lines make it
+ * 59.97 Hz at the same lane rate and line time.
  */
 static const struct drm_display_mode nt35523_mode = {
 	.clock = 263333,
@@ -169,9 +190,9 @@ static const struct drm_display_mode nt35523_mode = {
 	.hsync_end = 1536 + 424 + 10,
 	.htotal = 1536 + 424 + 10 + 140,
 	.vdisplay = 2048,
-	.vsync_start = 2048 + 14,
-	.vsync_end = 2048 + 14 + 2,
-	.vtotal = 2048 + 14 + 2 + 8,
+	.vsync_start = 2048 + 23,
+	.vsync_end = 2048 + 23 + 2,
+	.vtotal = 2048 + 23 + 2 + 8,
 	.width_mm = 120,
 	.height_mm = 160,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
@@ -179,6 +200,9 @@ static const struct drm_display_mode nt35523_mode = {
 
 static int nt35523_get_modes(struct drm_panel *panel, struct drm_connector *connector)
 {
+	/* RGB888 on the links: lets the host dither its wider pipeline down to 8 bits */
+	connector->display_info.bpc = 8;
+
 	return drm_connector_helper_get_modes_fixed(connector, &nt35523_mode);
 }
 
@@ -197,8 +221,13 @@ static ssize_t dsi_status_show(struct device *dev, struct device_attribute *attr
 {
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(dev);
 	static const u8 regs[] = { 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x05 };
+	struct nt35523 *ctx = mipi_dsi_get_drvdata(dsi);
 	ssize_t len = 0;
 	unsigned int i;
+
+	/* the host is powered down along with the panel */
+	if (!ctx->panel.prepared)
+		return sysfs_emit(buf, "off\n");
 
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		u8 val = 0;
@@ -214,8 +243,77 @@ static ssize_t dsi_status_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(dsi_status);
 
+/*
+ * Raw DCS access for bring-up, so that the panel's registers can be compared between a
+ * state that shows a picture and one that does not:
+ *   echo "w f0 55 aa 52 08 01" > dcs     write (first byte is the command)
+ *   echo "r ce 4" > dcs; cat dcs         read 4 bytes of register 0xce
+ */
+static u8 nt35523_dcs_reply[16];
+static int nt35523_dcs_reply_len;
+
+static ssize_t dcs_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(dev);
+	struct nt35523 *ctx = mipi_dsi_get_drvdata(dsi);
+	unsigned int v;
+	int n = 0, pos, ret;
+	u8 data[40];
+	char op;
+
+	if (!ctx->panel.prepared)
+		return -ENODEV;
+	if (sscanf(buf, " %c%n", &op, &pos) != 1)
+		return -EINVAL;
+	buf += pos;
+	while (n < (int)sizeof(data) && sscanf(buf, "%x%n", &v, &pos) == 1) {
+		data[n++] = v;
+		buf += pos;
+	}
+	if (op == 'w' && n >= 1) {
+		ret = mipi_dsi_dcs_write_buffer(dsi, data, n);
+	} else if (op == 'r' && n >= 2) {
+		size_t len = min_t(size_t, data[1], sizeof(nt35523_dcs_reply));
+
+		memset(nt35523_dcs_reply, 0, sizeof(nt35523_dcs_reply));
+		ret = mipi_dsi_dcs_read(dsi, data[0], nt35523_dcs_reply, len);
+		nt35523_dcs_reply_len = ret;
+	} else {
+		return -EINVAL;
+	}
+
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t dcs_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	if (nt35523_dcs_reply_len < 0)
+		return sysfs_emit(buf, "error %d\n", nt35523_dcs_reply_len);
+
+	return sysfs_emit(buf, "%*ph\n", nt35523_dcs_reply_len, nt35523_dcs_reply);
+}
+static DEVICE_ATTR_RW(dcs);
+
+/* bring-up: the reset lines by hand, "1" holds the panel in reset */
+static ssize_t rst_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct nt35523 *ctx = mipi_dsi_get_drvdata(to_mipi_dsi_device(dev));
+	bool on;
+
+	if (kstrtobool(buf, &on))
+		return -EINVAL;
+	nt35523_reset(ctx, on);
+
+	return count;
+}
+static DEVICE_ATTR_WO(rst);
+
 static struct attribute *nt35523_attrs[] = {
 	&dev_attr_dsi_status.attr,
+	&dev_attr_dcs.attr,
+	&dev_attr_rst.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(nt35523);
@@ -253,8 +351,17 @@ static int nt35523_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
+	/*
+	 * The clock lanes must drop back to LP between bursts, as the vendor's host has
+	 * them. With a free-running clock the panel shows nothing after a reset: it
+	 * answers commands and reports itself on (power mode 0x9c), but the screen is
+	 * black with the backlight lit, page 0 register 0xb7 reads 0x40 instead of 0x00
+	 * and the brightness readout (0x52) no longer follows the picture. Measured on
+	 * the running panel: gating the clock brings the picture back without a reset,
+	 * and a reset with the clock free-running loses it again.
+	 */
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
-			  MIPI_DSI_MODE_LPM;
+			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
 	/* the host must have the lanes in LP-11 before reset is released */
 	ctx->panel.prepare_prev_first = true;
