@@ -33,6 +33,8 @@
 #include <asm/barrier.h>
 #include <soc/mediatek/smi.h>
 
+#include "dma-iommu.h"
+
 #include <dt-bindings/memory/mtk-memory-port.h>
 
 #define REG_MMU_PT_BASE_ADDR			0x000
@@ -264,6 +266,7 @@ struct mtk_iommu_data {
 	struct iommu_device		iommu;
 	const struct mtk_iommu_plat_data *plat_data;
 	struct device			*smicomm_dev;
+	bool				held_for_consumers;
 
 	struct mtk_iommu_bank_data	*bank;
 	struct mtk_iommu_domain		*share_dom;
@@ -814,6 +817,13 @@ static int mtk_iommu_map(struct iommu_domain *domain, unsigned long iova,
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
 
+	/*
+	 * The page table only exists once a device has been attached. The core
+	 * tries firmware-requested direct mappings before that and again after.
+	 */
+	if (!dom->bank)
+		return -ENODEV;
+
 	/* The "4GB mode" M4U physically can not use the lower remap of Dram. */
 	if (dom->bank->parent_data->enable_4GB)
 		paddr |= BIT_ULL(32);
@@ -863,6 +873,10 @@ static phys_addr_t mtk_iommu_iova_to_phys(struct iommu_domain *domain,
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
 	phys_addr_t pa;
+
+	/* nothing is mapped in a domain that has no page table yet */
+	if (!dom->iop)
+		return 0;
 
 	pa = dom->iop->iova_to_phys(dom->iop, iova);
 	if (IS_ENABLED(CONFIG_PHYS_ADDR_T_64BIT) &&
@@ -1032,6 +1046,13 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 	const struct mtk_iommu_iova_region *resv, *curdom;
 	struct iommu_resv_region *region;
 	int prot = IOMMU_WRITE | IOMMU_READ;
+
+	/*
+	 * Regions the device tree asks for ("memory-region" with
+	 * "iommu-addresses"), such as a framebuffer the bootloader left the
+	 * display reading from.
+	 */
+	iommu_dma_get_resv_regions(dev, head);
 
 	if ((int)regionid < 0)
 		return;
@@ -1417,6 +1438,18 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, data);
 	mutex_init(&data->mutex);
 
+	/*
+	 * The multimedia masters reach memory through this block whether their
+	 * addresses are translated or not, and a bootloader can leave one of them
+	 * running: the display, reading its framebuffer. With the clock off its
+	 * requests are no longer granted, and one that is cut off may never
+	 * complete. Stay powered until every consumer has been probed; from then
+	 * on those in use hold the block through their larb.
+	 */
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_MM) &&
+	    !pm_runtime_resume_and_get(dev))
+		data->held_for_consumers = true;
+
 	if (MTK_IOMMU_HAS_FLAG(data->plat_data, SHARE_PGTABLE)) {
 		list_add_tail(&data->list, data->plat_data->hw_list);
 		data->hw_list = data->plat_data->hw_list;
@@ -1455,8 +1488,20 @@ out_list_del:
 			put_device(data->larb_imu[i].dev);
 	}
 out_runtime_disable:
+	if (data->held_for_consumers)
+		pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
 	return ret;
+}
+
+static void mtk_iommu_sync_state(struct device *dev)
+{
+	struct mtk_iommu_data *data = dev_get_drvdata(dev);
+
+	if (data->held_for_consumers) {
+		data->held_for_consumers = false;
+		pm_runtime_put(dev);
+	}
 }
 
 static void mtk_iommu_remove(struct platform_device *pdev)
@@ -1477,6 +1522,8 @@ static void mtk_iommu_remove(struct platform_device *pdev)
 		for (i = 0; i < MTK_LARB_NR_MAX; i++)
 			put_device(data->larb_imu[i].dev);
 	}
+	if (data->held_for_consumers)
+		pm_runtime_put_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	for (i = 0; i < data->plat_data->banks_num; i++) {
 		bank = &data->bank[i];
@@ -1492,6 +1539,7 @@ static int __maybe_unused mtk_iommu_runtime_suspend(struct device *dev)
 	struct mtk_iommu_suspend_reg *reg = &data->reg;
 	void __iomem *base;
 	int i = 0;
+
 
 	base = data->bank[i].base;
 	reg->wr_len_ctrl = readl_relaxed(base + REG_MMU_WR_LEN_CTRL);
@@ -1930,6 +1978,7 @@ static struct platform_driver mtk_iommu_driver = {
 		.name = "mtk-iommu",
 		.of_match_table = mtk_iommu_of_ids,
 		.pm = &mtk_iommu_pm_ops,
+		.sync_state = mtk_iommu_sync_state,
 	}
 };
 module_platform_driver(mtk_iommu_driver);
