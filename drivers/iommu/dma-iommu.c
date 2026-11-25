@@ -705,7 +705,13 @@ static int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev
 			return -EFAULT;
 		}
 
-		return 0;
+		/*
+		 * A domain shared by several devices: the regions of the first
+		 * one were reserved when the allocator was set up, but each of
+		 * the others can have regions of its own (a framebuffer the
+		 * firmware left one of them reading from, say).
+		 */
+		return iova_reserve_iommu_regions(dev, domain);
 	}
 
 	init_iova_domain(iovad, 1UL << order, base_pfn);
