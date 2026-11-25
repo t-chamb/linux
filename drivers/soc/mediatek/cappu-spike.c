@@ -24,6 +24,7 @@
 #include <linux/regmap.h>
 #include <linux/sched.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 
 #define CAPPU_WDT_BASE		0x10007000
 #define WDT_MODE		0x00
@@ -194,36 +195,49 @@ static int __init cappu_spike_mm_trace(void)
 early_initcall(cappu_spike_mm_trace);
 
 /*
- * Make every exit from this kernel land in LK's fastboot instead of the boot partition:
- * set the stock "fast boot" flag, RTC_PDN1 bit 13, which the vendor kernel sets for
- * "reboot bootloader" (rtc_mark_fast) and LK clears when it acts on it. With it set, a
- * reboot, panic, watchdog reset or long-press reset all end in fastboot, where the host
- * can flash the next image or run "fastboot reboot" for LineageOS.
+ * Where an exit from this kernel lands is decided by LK from two flags in RTC_PDN1 that
+ * the vendor kernel sets for "reboot bootloader" (rtc_mark_fast, bit 13) and "reboot
+ * recovery" (rtc_mark_recovery, bits 5:4 = 01), and that LK clears when it acts on them.
+ * With one of them set, a reboot, panic, watchdog reset or long-press reset all end
+ * there: in fastboot, where a host can flash the next image or run "fastboot reboot" for
+ * LineageOS, or in the recovery slot, which is where this kernel itself is booted from.
  */
 #define CAPPU_RTC_BBPU			0xe000
 #define CAPPU_RTC_BBPU_CBUSY		BIT(6)
 #define CAPPU_RTC_PDN1			0xe02c
+#define CAPPU_RTC_PDN1_RECOVERY_MASK	GENMASK(5, 4)
+#define CAPPU_RTC_PDN1_RECOVERY		BIT(4)
 #define CAPPU_RTC_PDN1_FAST_BOOT	BIT(13)
 #define CAPPU_RTC_WRTGR			0xe03c
 
+enum cappu_exit { CAPPU_EXIT_NORMAL, CAPPU_EXIT_FASTBOOT, CAPPU_EXIT_RECOVERY };
+static const char *const cappu_exit_names[] = { "normal", "fastboot", "recovery" };
+
 /*
- * cappu_spike.fastboot: 1 (the default) sets the flag at boot, 0 leaves it alone or,
- * written at run time, takes it back, so that a system that is meant to be used
- * rather than tested restarts into the regular boot.
+ * cappu_spike.exit: fastboot (the default, set once the PMIC is there), recovery or
+ * normal. A system that is meant to be used rather than tested writes "recovery" when
+ * it is up, so that a restart or a panic brings it back instead of leaving the tablet
+ * at the fastboot screen; a failure before that still ends in fastboot and cannot
+ * loop. "normal" is the boot partition (LineageOS 19.1), which does not survive a warm
+ * reset out of this kernel yet. cappu_spike.fastboot is the same switch as a boolean.
  */
 static struct regmap *cappu_rtc_regmap;
+static enum cappu_exit cappu_exit = CAPPU_EXIT_FASTBOOT;
 static bool cappu_fastboot = true;
 
-static int cappu_fastboot_flag_write(bool on)
+static int cappu_exit_write(enum cappu_exit mode)
 {
-	u32 before = 0, after = 0, bbpu;
+	u32 before = 0, after = 0, bbpu, val;
 	int ret;
 
 	ret = regmap_read(cappu_rtc_regmap, CAPPU_RTC_PDN1, &before);
+	val = before & ~(CAPPU_RTC_PDN1_FAST_BOOT | CAPPU_RTC_PDN1_RECOVERY_MASK);
+	if (mode == CAPPU_EXIT_FASTBOOT)
+		val |= CAPPU_RTC_PDN1_FAST_BOOT;
+	else if (mode == CAPPU_EXIT_RECOVERY)
+		val |= CAPPU_RTC_PDN1_RECOVERY;
 	if (!ret)
-		ret = regmap_write(cappu_rtc_regmap, CAPPU_RTC_PDN1,
-				   on ? before | CAPPU_RTC_PDN1_FAST_BOOT :
-					before & ~CAPPU_RTC_PDN1_FAST_BOOT);
+		ret = regmap_write(cappu_rtc_regmap, CAPPU_RTC_PDN1, val);
 	if (!ret)
 		ret = regmap_write(cappu_rtc_regmap, CAPPU_RTC_WRTGR, 1);
 	if (!ret)
@@ -231,25 +245,48 @@ static int cappu_fastboot_flag_write(bool on)
 					       !(bbpu & CAPPU_RTC_BBPU_CBUSY), 1000, 500000);
 	regmap_read(cappu_rtc_regmap, CAPPU_RTC_PDN1, &after);
 	pr_info("cappu-spike: next reset lands in %s (RTC_PDN1 %#x -> %#x, ret %d)\n",
-		on ? "fastboot" : "the regular boot", before, after, ret);
+		cappu_exit_names[mode], before, after, ret);
 	return ret;
 }
+
+static int cappu_exit_apply(enum cappu_exit mode)
+{
+	int ret = 0;
+
+	/* before the PMIC is there: the initcall below applies it */
+	if (cappu_rtc_regmap)
+		ret = cappu_exit_write(mode);
+	if (!ret) {
+		cappu_exit = mode;
+		cappu_fastboot = mode == CAPPU_EXIT_FASTBOOT;
+	}
+	return ret;
+}
+
+static int cappu_exit_set(const char *val, const struct kernel_param *kp)
+{
+	int mode = sysfs_match_string(cappu_exit_names, val);
+
+	return mode < 0 ? mode : cappu_exit_apply(mode);
+}
+
+static int cappu_exit_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", cappu_exit_names[cappu_exit]);
+}
+
+static const struct kernel_param_ops cappu_exit_ops = {
+	.set = cappu_exit_set,
+	.get = cappu_exit_get,
+};
+module_param_cb(exit, &cappu_exit_ops, NULL, 0644);
 
 static int cappu_fastboot_set(const char *val, const struct kernel_param *kp)
 {
 	bool on;
 	int ret = kstrtobool(val, &on);
 
-	if (ret)
-		return ret;
-	/* before the PMIC is there: the initcall below applies it */
-	if (cappu_rtc_regmap) {
-		ret = cappu_fastboot_flag_write(on);
-		if (ret)
-			return ret;
-	}
-	cappu_fastboot = on;
-	return 0;
+	return ret ? ret : cappu_exit_apply(on ? CAPPU_EXIT_FASTBOOT : CAPPU_EXIT_NORMAL);
 }
 
 static const struct kernel_param_ops cappu_fastboot_ops = {
@@ -257,6 +294,16 @@ static const struct kernel_param_ops cappu_fastboot_ops = {
 	.get = param_get_bool,
 };
 module_param_cb(fastboot, &cappu_fastboot_ops, &cappu_fastboot, 0644);
+
+/* "reboot bootloader" means fastboot whatever the standing choice is */
+static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, void *cmd)
+{
+	if (cappu_rtc_regmap && code == SYS_RESTART && cmd && !strcmp(cmd, "bootloader"))
+		cappu_exit_write(CAPPU_EXIT_FASTBOOT);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block cappu_reboot_nb = { .notifier_call = cappu_reboot_notify };
 
 static int __init cappu_spike_fastboot_flag(void)
 {
@@ -284,8 +331,9 @@ static int __init cappu_spike_fastboot_flag(void)
 
 	/* the PMIC is never unbound on this board: keep its regmap for the parameter */
 	cappu_rtc_regmap = chip->regmap;
-	if (cappu_fastboot)
-		cappu_fastboot_flag_write(true);
+	if (cappu_exit != CAPPU_EXIT_NORMAL)
+		cappu_exit_write(cappu_exit);
+	register_reboot_notifier(&cappu_reboot_nb);
 	return 0;
 }
 late_initcall(cappu_spike_fastboot_flag);
