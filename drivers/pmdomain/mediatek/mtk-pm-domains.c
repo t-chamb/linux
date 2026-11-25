@@ -693,6 +693,10 @@ static int scpsys_modem_sec_power_on(bool on)
 	return 0;
 }
 
+
+/* cappu bring-up: report the step after which the display state changes */
+extern void cappu_mm_check(const char *what);
+#define CAPPU_STEP(step) do { char _w[64]; snprintf(_w, sizeof(_w), "%s power_on step %s", genpd->name, step); cappu_mm_check(_w); } while (0)
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
@@ -700,10 +704,12 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	int ret;
 
 	ret = scpsys_regulator_enable(pd->supply);
+	CAPPU_STEP("regulator");
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);
+	CAPPU_STEP("clks");
 	if (ret)
 		goto err_reg;
 
@@ -719,6 +725,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 		ret = scpsys_simple_pwrseq_on(pd);
 	else
 		ret = scpsys_ctl_pwrseq_on(pd);
+	CAPPU_STEP("pwrseq");
 
 	if (ret)
 		goto err_pwr_ack;
@@ -729,6 +736,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	 * need to enable after subsys clocks enable.
 	 */
 	ret = scpsys_bus_protect_disable(pd, BUS_PROT_IGNORE_SUBCLK);
+	CAPPU_STEP("bus_prot_1");
 	if (ret < 0)
 		goto err_pwr_ack;
 
@@ -747,11 +755,13 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	if (!MTK_SCPD_CAPS(pd, MTK_SCPD_SIMPLE_PWRSEQ) &&
 	    !MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_SECURE_PWRSEQ)) {
 		ret = scpsys_sram_enable(pd);
+	CAPPU_STEP("sram");
 		if (ret < 0)
 			goto err_disable_subsys_clks;
 	}
 
 	ret = scpsys_bus_protect_disable(pd, 0);
+	CAPPU_STEP("bus_prot_0");
 	if (ret < 0)
 		goto err_disable_sram;
 
@@ -1454,17 +1464,30 @@ static int scpsys_probe(struct platform_device *pdev)
 		if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
 			continue;
 
+		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL) {
+			u32 s1, s2, c;
+
+			regmap_read(scpsys->base, pd->data->pwr_sta_offs, &s1);
+			regmap_read(scpsys->base, pd->data->pwr_sta2nd_offs, &s2);
+			regmap_read(scpsys->base, pd->data->ctl_offs, &c);
+			dev_info(dev, "%s: before power-on: PWR_STATUS %#x PWR_STATUS_2ND %#x PWR_CON %#x (mask %#x)\n",
+				 pd->genpd.name, s1, s2, c, pd->data->sta_mask);
+		}
+
 		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_DIRECT_CTL &&
 		    scpsys_domain_is_on(pd)) {
 			/*
-			 * The bootloader left this domain on, possibly with
-			 * hardware running in it (its display pipeline, in
-			 * MM). Re-running the power sequence resets that
-			 * hardware, so only take the references the power-off
-			 * path expects: regulator and clocks.
+			 * Bring-up change (Mi Pad 3): the bootloader left this
+			 * domain on, possibly with hardware running in it (LK's
+			 * display pipeline in MM). Re-running the power sequence
+			 * resets that hardware, so only take the references the
+			 * power-off path expects: regulator and clocks.
 			 */
-			dev_info(dev, "%s: already on, not re-running its power sequence\n",
-				 pd->genpd.name);
+			u32 con;
+
+			regmap_read(scpsys->base, pd->data->ctl_offs, &con);
+			dev_info(dev, "%s: already on (PWR_CON %#x), not re-running its power sequence\n",
+				 pd->genpd.name, con);
 			ret = scpsys_regulator_enable(pd->supply);
 			if (!ret)
 				ret = clk_bulk_prepare_enable(pd->num_clks, pd->clks);

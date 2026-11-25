@@ -227,11 +227,42 @@ void __init efi_earlycon_reprobe(void)
 static int __init efi_earlycon_setup(struct earlycon_device *device,
 				     const char *opt)
 {
-	const struct screen_info *si = &sysfb_primary_display.screen;
+	struct screen_info *si = &sysfb_primary_display.screen;
 	u16 xres, yres;
 	u32 i;
 
 	fb_wb = opt && !strcmp(opt, "ram");
+
+	/*
+	 * Bring-up hack, not for upstream: "earlycon=efifb,cappu" describes the
+	 * framebuffer the Xiaomi Mi Pad 3 bootloader leaves scanning out, so the
+	 * kernel log is on the panel from setup_arch() on.
+	 */
+	if (opt && !strcmp(opt, "cappu") && si->orig_video_isVGA != VIDEO_TYPE_EFI) {
+		/*
+		 * Also arm the TOPRGU watchdog the way the stock kernel runs it (external
+		 * reset on, which a canary showed resets cleanly with DRAM intact), 31 s, so
+		 * a hang at any later point reboots into LineageOS, which reads the ramoops
+		 * console zone. LK leaves the watchdog off; mtk_wdt takes it over when it
+		 * probes.
+		 */
+		void __iomem *wdt = early_ioremap(0x10007000, 0x10);
+
+		if (wdt) {
+			writel(((31 << 6) << 5) | 0x8, wdt + 0x04);	/* WDT_LENGTH */
+			writel(0x1971, wdt + 0x08);			/* WDT_RST reload */
+			writel(0x22000000 | BIT(2) | BIT(0), wdt);	/* WDT_MODE */
+			early_iounmap(wdt, 0x10);
+		}
+
+		si->orig_video_isVGA = VIDEO_TYPE_EFI;
+		si->lfb_base = 0xfcf00000;
+		si->lfb_size = 1536 * 2048 * 4;
+		si->lfb_width = 1536;
+		si->lfb_height = 2048;
+		si->lfb_depth = 32;
+		si->lfb_linelength = 1536 * 4;
+	}
 
 	if (si->orig_video_isVGA != VIDEO_TYPE_EFI) {
 		fb_probed = true;
