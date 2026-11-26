@@ -47,26 +47,30 @@
 #define WDT_RST_RELOAD		0x1971
 #define CAPPU_WDT_TIMEOUT_S	31
 
+static void __iomem *cappu_wdt;
+
+static u32 cappu_watchdog_arm(void)
+{
+	u32 before = readl(cappu_wdt + WDT_MODE);
+
+	writel(((CAPPU_WDT_TIMEOUT_S << 6) << 5) | WDT_LENGTH_KEY, cappu_wdt + WDT_LENGTH);
+	writel(WDT_RST_RELOAD, cappu_wdt + WDT_RST);
+	writel(WDT_MODE_KEY | WDT_MODE_AUTO_RESTART | WDT_MODE_EXRST_EN | WDT_MODE_EN,
+	       cappu_wdt + WDT_MODE);
+	return before;
+}
+
 static int __init cappu_spike_arm_watchdog(void)
 {
-	void __iomem *wdt;
-	u32 before;
-
 	if (!of_machine_is_compatible("xiaomi,cappu"))
 		return 0;
 
-	wdt = ioremap(CAPPU_WDT_BASE, 0x100);
-	if (!wdt)
+	cappu_wdt = ioremap(CAPPU_WDT_BASE, 0x100);
+	if (!cappu_wdt)
 		return -ENOMEM;
 
-	before = readl(wdt + WDT_MODE);
-	writel(((CAPPU_WDT_TIMEOUT_S << 6) << 5) | WDT_LENGTH_KEY, wdt + WDT_LENGTH);
-	writel(WDT_RST_RELOAD, wdt + WDT_RST);
-	writel(WDT_MODE_KEY | WDT_MODE_AUTO_RESTART | WDT_MODE_EXRST_EN | WDT_MODE_EN,
-	       wdt + WDT_MODE);
 	pr_info("cappu-spike: watchdog armed, %d s, external reset (WDT_MODE was 0x%08x)\n",
-		CAPPU_WDT_TIMEOUT_S, before);
-	iounmap(wdt);
+		CAPPU_WDT_TIMEOUT_S, cappu_watchdog_arm());
 	return 0;
 }
 early_initcall(cappu_spike_arm_watchdog);
@@ -314,6 +318,14 @@ module_param_cb(fastboot, &cappu_fastboot_ops, &cappu_fastboot, 0644);
  */
 static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, void *cmd)
 {
+	/*
+	 * After the watchdog core's own notifier, which stops the watchdog: from here
+	 * to the end of a power-off nothing else would notice a hang (see
+	 * cappu_power_off()). A halt is the same dark tablet, and is what a power-off
+	 * turns into when the kernel finds no handler for it.
+	 */
+	if ((code == SYS_POWER_OFF || code == SYS_HALT) && cappu_wdt)
+		cappu_watchdog_arm();
 	if (!cappu_rtc_regmap || code != SYS_RESTART || !cmd)
 		return NOTIFY_DONE;
 	if (!strcmp(cmd, "bootloader"))
@@ -323,7 +335,65 @@ static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, vo
 	return NOTIFY_DONE;
 }
 
-static struct notifier_block cappu_reboot_nb = { .notifier_call = cappu_reboot_notify };
+static struct notifier_block cappu_reboot_nb = {
+	.notifier_call = cappu_reboot_notify,
+	.priority = -1,
+};
+
+/*
+ * Power off, the way the stock kernel does it (mt_power_off()): write the RTC's BBPU
+ * register with its power-hold bit clear, and the PMIC takes the rails away. The
+ * stock kernel then waits a second and, still running because a charger holds the
+ * PMIC up, resets into its charging mode; here that case is a restart, which the
+ * standing exit sends back to this system.
+ *
+ * Seen on 2026-11-26 with the USB cable in: the preloader was on USB 6 s after the
+ * command and the log of the boot before was gone from ramoops, which a restart
+ * keeps. So the rails did drop, the cable switched the tablet on again, and LK
+ * started this system as the standing exit says. Without a cable it has not been
+ * tried.
+ *
+ * The kernel only starts a power-off when a handler of the last stage is registered,
+ * and halts otherwise ("Power off not available: System halted instead"). That is
+ * where the first try ended, before this function was ever called, and with the
+ * watchdog stopped: a dark tablet that only a long press of the Power key brought
+ * back. cappu_power_off_last() is that handler; nothing is left for it to do. And
+ * the watchdog, which the watchdog core stops before a power-off or a halt, is armed
+ * again in the reboot notifier and here: whatever does not switch the tablet off, at
+ * whatever stage, ends in a reset half a minute later.
+ *
+ * In the prepare stage: devices are shut down by then, and the PMIC wrapper can
+ * still sleep.
+ */
+#define CAPPU_RTC_BBPU_PWREN		BIT(0)
+#define CAPPU_RTC_BBPU_AUTO		BIT(3)
+#define CAPPU_RTC_BBPU_KEY		(0x43 << 8)
+
+static int cappu_power_off(struct sys_off_data *data)
+{
+	u32 bbpu;
+
+	if (cappu_wdt)
+		cappu_watchdog_arm();
+	pr_emerg("cappu-spike: power off: watchdog armed again, telling the PMIC\n");
+	if (!cappu_rtc_regmap)
+		return NOTIFY_DONE;
+	regmap_write(cappu_rtc_regmap, CAPPU_RTC_BBPU,
+		     CAPPU_RTC_BBPU_KEY | CAPPU_RTC_BBPU_AUTO | CAPPU_RTC_BBPU_PWREN);
+	regmap_write(cappu_rtc_regmap, CAPPU_RTC_WRTGR, 1);
+	regmap_read_poll_timeout(cappu_rtc_regmap, CAPPU_RTC_BBPU, bbpu,
+				 !(bbpu & CAPPU_RTC_BBPU_CBUSY), 1000, 500000);
+	msleep(1500);
+	pr_emerg("cappu-spike: still powered 1.5 s after the PMIC was told to switch off (a charger keeps it up): restarting\n");
+	machine_restart(NULL);
+	return NOTIFY_DONE;
+}
+
+static int cappu_power_off_last(struct sys_off_data *data)
+{
+	pr_emerg("cappu-spike: power off: still running at the last stage, the watchdog ends this\n");
+	return NOTIFY_DONE;
+}
 
 static int __init cappu_spike_fastboot_flag(void)
 {
@@ -354,6 +424,10 @@ static int __init cappu_spike_fastboot_flag(void)
 	if (cappu_exit != CAPPU_EXIT_NORMAL)
 		cappu_exit_write(cappu_exit);
 	register_reboot_notifier(&cappu_reboot_nb);
+	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_DEFAULT,
+				 cappu_power_off, NULL);
+	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_DEFAULT,
+				 cappu_power_off_last, NULL);
 	return 0;
 }
 late_initcall(cappu_spike_fastboot_flag);
