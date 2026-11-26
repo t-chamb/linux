@@ -8,6 +8,15 @@
  * DRAM intact, so LineageOS then reads the ramoops console zone (0 bit errors in 4 KB).
  * Without the external reset the board stays stuck with no preloader on USB. mtk_wdt
  * finds it running when it probes and keeps it fed from then on.
+ *
+ * The preloader tells a restart from a start by the "auto restart" bit of the mode
+ * register (the stock kernel sets it in wdt_arch_reset(); mainline calls the same bit
+ * AUTO_START and leaves it alone). Without it a reset that is to end in the boot
+ * partition is not taken for a restart: the tablet goes round preloader and LK every
+ * 16 s and never starts a kernel (the fastboot and recovery flags are acted on
+ * either way). With it LK reports "wdt_by_pass_pwk" and boots. mtk_wdt keeps the bit
+ * through its own writes of the register, so setting it here covers restart, panic
+ * and the watchdog's own reset.
  */
 #include <linux/moduleparam.h>
 #include <linux/delay.h>
@@ -30,6 +39,7 @@
 #define WDT_MODE		0x00
 #define WDT_MODE_EN		BIT(0)
 #define WDT_MODE_EXRST_EN	BIT(2)
+#define WDT_MODE_AUTO_RESTART	BIT(4)
 #define WDT_MODE_KEY		0x22000000
 #define WDT_LENGTH		0x04
 #define WDT_LENGTH_KEY		0x8
@@ -52,7 +62,8 @@ static int __init cappu_spike_arm_watchdog(void)
 	before = readl(wdt + WDT_MODE);
 	writel(((CAPPU_WDT_TIMEOUT_S << 6) << 5) | WDT_LENGTH_KEY, wdt + WDT_LENGTH);
 	writel(WDT_RST_RELOAD, wdt + WDT_RST);
-	writel(WDT_MODE_KEY | WDT_MODE_EXRST_EN | WDT_MODE_EN, wdt + WDT_MODE);
+	writel(WDT_MODE_KEY | WDT_MODE_AUTO_RESTART | WDT_MODE_EXRST_EN | WDT_MODE_EN,
+	       wdt + WDT_MODE);
 	pr_info("cappu-spike: watchdog armed, %d s, external reset (WDT_MODE was 0x%08x)\n",
 		CAPPU_WDT_TIMEOUT_S, before);
 	iounmap(wdt);
@@ -218,8 +229,8 @@ static const char *const cappu_exit_names[] = { "normal", "fastboot", "recovery"
  * normal. A system that is meant to be used rather than tested writes "recovery" when
  * it is up, so that a restart or a panic brings it back instead of leaving the tablet
  * at the fastboot screen; a failure before that still ends in fastboot and cannot
- * loop. "normal" is the boot partition (LineageOS 19.1), which does not survive a warm
- * reset out of this kernel yet. cappu_spike.fastboot is the same switch as a boolean.
+ * loop. "normal" is the boot partition (LineageOS 19.1); "reboot recovery" picks it
+ * for one restart. cappu_spike.fastboot is the same switch as a boolean.
  */
 static struct regmap *cappu_rtc_regmap;
 static enum cappu_exit cappu_exit = CAPPU_EXIT_FASTBOOT;
@@ -295,11 +306,20 @@ static const struct kernel_param_ops cappu_fastboot_ops = {
 };
 module_param_cb(fastboot, &cappu_fastboot_ops, &cappu_fastboot, 0644);
 
-/* "reboot bootloader" means fastboot whatever the standing choice is */
+/*
+ * Two restarts mean a place whatever the standing choice is: "reboot bootloader" is
+ * fastboot, and "reboot recovery" is the system on the boot partition. Seen from
+ * there this kernel is what its own "restart to recovery" starts, so the same entry
+ * of the power menu leads from either system to the other.
+ */
 static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, void *cmd)
 {
-	if (cappu_rtc_regmap && code == SYS_RESTART && cmd && !strcmp(cmd, "bootloader"))
+	if (!cappu_rtc_regmap || code != SYS_RESTART || !cmd)
+		return NOTIFY_DONE;
+	if (!strcmp(cmd, "bootloader"))
 		cappu_exit_write(CAPPU_EXIT_FASTBOOT);
+	else if (!strcmp(cmd, "recovery"))
+		cappu_exit_write(CAPPU_EXIT_NORMAL);
 	return NOTIFY_DONE;
 }
 
@@ -341,8 +361,10 @@ late_initcall(cappu_spike_fastboot_flag);
 /*
  * Leave the BCM4356 in reset whenever this kernel restarts or panics. A warm reset does
  * not power-cycle the chip, and LineageOS's bcmdhd only raises WL_REG_ON and expects a
- * fresh chip; a direct reset from here into LineageOS with Wi-Fi up gave a boot loop
- * (2026-11-22). WL_REG_ON is GPIO31, BT_REG_ON is GPIO32; clear both data-out bits.
+ * fresh chip. (The boot loop of 2026-11-22 that this was written for was the
+ * watchdog's restart bit, see the top of this file; whether bcmdhd copes with a chip
+ * left running has not been tried since.) WL_REG_ON is GPIO31, BT_REG_ON is GPIO32;
+ * clear both data-out bits.
  */
 #define CAPPU_GPIO_BASE		0x10005000
 #define CAPPU_GPIO_DOUT1_CLR	0x418
