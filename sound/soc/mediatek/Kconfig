@@ -121,6 +121,18 @@ config SND_SOC_MT8173
 	  Select Y if you have such device.
 	  Ex: MT8173
 
+config SND_SOC_MT8173_CAPPU
+	tristate "ASoC Audio driver for the Xiaomi Mi Pad 3 (cappu)"
+	depends on SND_SOC_MT8173 && I2C
+	select SND_SOC_RT5659
+	select SND_SOC_TFA989X
+	help
+	  This adds the ASoC machine driver for the Xiaomi Mi Pad 3
+	  (MT8176): an RT5659 codec on the SoC's I2S1/I2S2, and two
+	  TFA9891 speaker amplifiers on the codec's third interface.
+	  Select Y if you have such device.
+	  If unsure select "N".
+
 config SND_SOC_MT8173_MAX98090
 	tristate "ASoC Audio driver for MT8173 with MAX98090 codec"
 	depends on SND_SOC_MT8173 && I2C
