@@ -428,27 +428,21 @@ static void mtk_mdp_prepare_addr(struct mtk_mdp_ctx *ctx,
 				 struct mtk_mdp_frame *frame,
 				 struct mtk_mdp_addr *addr)
 {
-	u32 pix_size, planes, i;
+	u32 planes, comps, i;
 
-	pix_size = frame->width * frame->height;
 	planes = min_t(u32, frame->fmt->num_planes, ARRAY_SIZE(addr->addr));
+	comps = min_t(u32, frame->fmt->num_comp, ARRAY_SIZE(addr->addr));
 	for (i = 0; i < planes; i++)
 		addr->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i);
 
-	if (planes == 1) {
-		if (frame->fmt->pixelformat == V4L2_PIX_FMT_YVU420) {
-			addr->addr[1] = (dma_addr_t)(addr->addr[0] + pix_size);
-			addr->addr[2] = (dma_addr_t)(addr->addr[1] +
-					(pix_size >> 2));
-		} else {
-			dev_err(&ctx->mdp_dev->pdev->dev,
-				"Invalid pixelformat:0x%x\n",
-				frame->fmt->pixelformat);
-		}
-	}
-	mtk_mdp_dbg(3, "[%d] planes:%d, size:%d, addr:%p,%p,%p",
-		    ctx->id, planes, pix_size, (void *)addr->addr[0],
-		    (void *)addr->addr[1], (void *)addr->addr[2]);
+	/* The other colour planes of a single-plane format follow plane 0. */
+	for (; i < comps; i++)
+		addr->addr[i] = addr->addr[i - 1] +
+				mtk_mdp_frame_plane_size(frame, i - 1);
+
+	mtk_mdp_dbg(3, "[%d] planes:%d, addr:%pad,%pad,%pad",
+		    ctx->id, comps, &addr->addr[0], &addr->addr[1],
+		    &addr->addr[2]);
 }
 
 static void mtk_mdp_m2m_get_bufs(struct mtk_mdp_ctx *ctx)

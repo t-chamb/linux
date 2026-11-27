@@ -6,6 +6,7 @@
  */
 
 #include <linux/platform_device.h>
+#include <media/v4l2-common.h>
 
 #include "mtk_mdp_core.h"
 #include "mtk_mdp_regs.h"
@@ -43,6 +44,33 @@ static int32_t mtk_mdp_map_color_format(int v4l2_format)
 	mtk_mdp_err("Unknown format 0x%x", v4l2_format);
 
 	return MDP_COLOR_UNKNOWN;
+}
+
+/*
+ * Size of colour plane @i of @frame. A format with one memory plane per
+ * colour plane uses the size negotiated for that memory plane. The colour
+ * planes of a single-plane format follow each other in the buffer, each one
+ * as large as its pitch times its number of lines.
+ */
+u32 mtk_mdp_frame_plane_size(const struct mtk_mdp_frame *frame, unsigned int i)
+{
+	const struct v4l2_format_info *info;
+	u32 pitch = frame->pitch[0];
+	u32 lines = frame->height;
+
+	if (frame->fmt->num_planes > 1)
+		return frame->payload[i];
+
+	info = v4l2_format_info(frame->fmt->pixelformat);
+	if (WARN_ON(!info))
+		return 0;
+
+	if (i > 0) {
+		pitch = pitch * info->bpp[i] / (info->bpp[0] * info->hdiv);
+		lines = DIV_ROUND_UP(lines, info->vdiv);
+	}
+
+	return pitch * lines;
 }
 
 void mtk_mdp_hw_set_input_addr(struct mtk_mdp_ctx *ctx,
@@ -98,7 +126,7 @@ void mtk_mdp_hw_set_in_image_format(struct mtk_mdp_ctx *ctx)
 	config->h_stride = 0; /* MDP will calculate it by color format. */
 
 	for (i = 0; i < src_buf->plane_num; i++)
-		src_buf->plane_size[i] = frame->payload[i];
+		src_buf->plane_size[i] = mtk_mdp_frame_plane_size(frame, i);
 }
 
 void mtk_mdp_hw_set_out_size(struct mtk_mdp_ctx *ctx)
@@ -128,7 +156,7 @@ void mtk_mdp_hw_set_out_image_format(struct mtk_mdp_ctx *ctx)
 	config->w_stride = 0; /* MDP will calculate it by color format. */
 	config->h_stride = 0; /* MDP will calculate it by color format. */
 	for (i = 0; i < dst_buf->plane_num; i++)
-		dst_buf->plane_size[i] = frame->payload[i];
+		dst_buf->plane_size[i] = mtk_mdp_frame_plane_size(frame, i);
 }
 
 void mtk_mdp_hw_set_rotation(struct mtk_mdp_ctx *ctx)
