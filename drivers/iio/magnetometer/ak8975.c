@@ -195,6 +195,17 @@ static long ak09912_raw_to_gauss(u16 data)
 	return (((long)data + 128) * 1500) / 256;
 }
 
+/*
+ * AK09916 has no fuse ROM, so no sensitivity adjustment values: every part has
+ * the 0.15 uT/LSB of an AK09912 whose ASA value is 128. The registers where the
+ * others keep the ASA values read back 0xff on it, which taken as ASA would make
+ * the scale half as large again as it is.
+ */
+static long ak09916_raw_to_gauss(u16 data)
+{
+	return 1500;
+}
+
 /* Compatible Asahi Kasei Compass parts */
 enum asahi_compass_chipset {
 	AK8975,
@@ -239,6 +250,8 @@ enum ak_chan_index {
 
 struct ak_def {
 	enum asahi_compass_chipset type;
+	/* the part keeps sensitivity adjustment (ASA) values in a fuse ROM */
+	bool has_fuse_rom;
 	long (*raw_to_gauss)(u16 data);
 	u16 range;
 	u8 ctrl_regs[REGS_END];
@@ -250,6 +263,7 @@ struct ak_def {
 static const struct ak_def ak_def_array[] = {
 	[AK8975] = {
 		.type = AK8975,
+		.has_fuse_rom = true,
 		.raw_to_gauss = ak8975_raw_to_gauss,
 		.range = 4096,
 		.ctrl_regs = {
@@ -275,6 +289,7 @@ static const struct ak_def ak_def_array[] = {
 	},
 	[AK8963] = {
 		.type = AK8963,
+		.has_fuse_rom = true,
 		.raw_to_gauss = ak8963_09911_raw_to_gauss,
 		.range = 8190,
 		.ctrl_regs = {
@@ -300,6 +315,7 @@ static const struct ak_def ak_def_array[] = {
 	},
 	[AK09911] = {
 		.type = AK09911,
+		.has_fuse_rom = true,
 		.raw_to_gauss = ak8963_09911_raw_to_gauss,
 		.range = 8192,
 		.ctrl_regs = {
@@ -325,6 +341,7 @@ static const struct ak_def ak_def_array[] = {
 	},
 	[AK09912] = {
 		.type = AK09912,
+		.has_fuse_rom = true,
 		.raw_to_gauss = ak09912_raw_to_gauss,
 		.range = 32752,
 		.ctrl_regs = {
@@ -350,7 +367,7 @@ static const struct ak_def ak_def_array[] = {
 	},
 	[AK09916] = {
 		.type = AK09916,
-		.raw_to_gauss = ak09912_raw_to_gauss,
+		.raw_to_gauss = ak09916_raw_to_gauss,
 		.range = 32752,
 		.ctrl_regs = {
 			AK09912_REG_ST1,
@@ -378,6 +395,7 @@ static const struct ak_def ak_def_array[] = {
 		 * unknown id messages.
 		 */
 		.type = AK09918,
+		.has_fuse_rom = true,
 		.raw_to_gauss = ak09912_raw_to_gauss,
 		.range = 32752,
 		.ctrl_regs = {
@@ -611,20 +629,22 @@ static int ak8975_setup(struct ak8975_data *data)
 	struct device *dev = &client->dev;
 	int ret;
 
-	/* Write the fused rom access mode. */
-	ret = ak8975_set_mode(data, FUSE_ROM);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Error in setting fuse access mode\n");
+	if (data->def->has_fuse_rom) {
+		/* Write the fused rom access mode. */
+		ret = ak8975_set_mode(data, FUSE_ROM);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "Error in setting fuse access mode\n");
 
-	/* Get asa data and store in the device data. */
-	ret = i2c_smbus_read_i2c_block_data_or_emulated(client,
-							data->def->ctrl_regs[ASA_BASE],
-							sizeof(data->asa),
-							data->asa);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Not able to read asa data\n");
-	if (ret != sizeof(data->asa))
-		return dev_err_probe(dev, -EIO, "Error reading asa data\n");
+		/* Get asa data and store in the device data. */
+		ret = i2c_smbus_read_i2c_block_data_or_emulated(client,
+								data->def->ctrl_regs[ASA_BASE],
+								sizeof(data->asa),
+								data->asa);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "Not able to read asa data\n");
+		if (ret != sizeof(data->asa))
+			return dev_err_probe(dev, -EIO, "Error reading asa data\n");
+	}
 
 	/* After reading fuse ROM data set power-down mode */
 	ret = ak8975_set_mode(data, POWER_DOWN);
