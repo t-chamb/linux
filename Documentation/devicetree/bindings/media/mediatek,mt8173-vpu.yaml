@@ -39,6 +39,13 @@ properties:
   memory-region:
     maxItems: 1
 
+  mediatek,scpsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The system power manager (SCPSYS/SPM) syscon, whose MD32_SRAM_CON register
+      powers the VPU's TCM. Firmware may leave that SRAM powered down, and the
+      VPU cannot be loaded then.
+
 required:
   - compatible
   - reg
@@ -68,6 +75,7 @@ examples:
             clocks = <&topckgen CLK_TOP_SCP_SEL>;
             clock-names = "main";
             memory-region = <&vpu_dma_reserved>;
+            mediatek,scpsys = <&scpsys>;
         };
     };
 
