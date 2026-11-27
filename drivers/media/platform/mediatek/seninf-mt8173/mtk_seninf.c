@@ -1482,6 +1482,47 @@ static int mtk_seninf_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(mtk_seninf_status);
 
+static void mtk_seninf_dump_window(struct seq_file *s,
+				   struct mtk_seninf *seninf, u32 from, u32 to)
+{
+	u32 off;
+
+	for (off = from; off < to; off += 16)
+		seq_printf(s, "%04x: %08x %08x %08x %08x\n", off,
+			   mtk_seninf_read(seninf, off),
+			   mtk_seninf_read(seninf, off + 4),
+			   mtk_seninf_read(seninf, off + 8),
+			   mtk_seninf_read(seninf, off + 12));
+}
+
+/* The top, and per SENINF its control/mux, TG and NCSI2 words */
+static int mtk_seninf_regs_show(struct seq_file *s, void *unused)
+{
+	struct mtk_seninf *seninf = s->private;
+	unsigned int n;
+
+	if (pm_runtime_get_if_in_use(seninf->dev) <= 0) {
+		seq_puts(s, "powered off\n");
+		return 0;
+	}
+
+	mtk_seninf_dump_window(s, seninf, 0x000, 0x040);
+	for (n = 0; n < MTK_SENINF_NUM_MUX; n++) {
+		u32 base = SENINF_PORT_BASE(n);
+
+		mtk_seninf_dump_window(s, seninf, base, base + 0x060);
+		mtk_seninf_dump_window(s, seninf, base + 0x100, base + 0x120);
+		if (n < MTK_SENINF_NUM_CSI)
+			mtk_seninf_dump_window(s, seninf, base + 0x2a0,
+					       base + 0x2e0);
+	}
+
+	pm_runtime_put(seninf->dev);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mtk_seninf_regs);
+
 /* -----------------------------------------------------------------------------
  * Platform driver
  */
@@ -1629,6 +1670,8 @@ static int mtk_seninf_probe(struct platform_device *pdev)
 	seninf->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("status", 0400, seninf->debugfs, seninf,
 			    &mtk_seninf_status_fops);
+	debugfs_create_file("regs", 0400, seninf->debugfs, seninf,
+			    &mtk_seninf_regs_fops);
 
 	return 0;
 
