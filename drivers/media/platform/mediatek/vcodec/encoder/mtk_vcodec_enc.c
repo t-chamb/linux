@@ -815,9 +815,18 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 	int i;
 
 	for (i = 0; i < q_data->fmt->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < q_data->sizeimage[i]) {
-			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu < %d)",
-					  i, vb2_plane_size(vb, i), q_data->sizeimage[i]);
+		unsigned int offset = vb->planes[i].data_offset;
+		unsigned long size = vb2_plane_size(vb, i);
+
+		if (!IS_ALIGNED(offset, MTK_VENC_PLANE_ADDR_ALIGN)) {
+			mtk_v4l2_venc_err(ctx, "plane %d data offset %u is not %u-byte aligned",
+					  i, offset, MTK_VENC_PLANE_ADDR_ALIGN);
+			return -EINVAL;
+		}
+
+		if (offset > size || size - offset < q_data->sizeimage[i]) {
+			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu - %u < %d)",
+					  i, size, offset, q_data->sizeimage[i]);
 			return -EINVAL;
 		}
 	}
@@ -1152,11 +1161,18 @@ static void mtk_venc_worker(struct work_struct *work)
 		return;
 	}
 
+	/*
+	 * A plane of an input frame starts data_offset bytes into its buffer,
+	 * so that the planes of one frame can share a single buffer.
+	 */
 	for (i = 0; i < src_buf->vb2_buf.num_planes ; i++) {
+		struct vb2_plane *plane = &src_buf->vb2_buf.planes[i];
+
 		frm_buf.fb_addr[i].dma_addr =
-				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i);
+				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i) +
+				plane->data_offset;
 		frm_buf.fb_addr[i].size =
-				(size_t)src_buf->vb2_buf.planes[i].length;
+				(size_t)(plane->length - plane->data_offset);
 	}
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
