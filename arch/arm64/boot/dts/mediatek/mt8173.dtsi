@@ -572,6 +572,7 @@
 			clocks = <&topckgen CLK_TOP_SCP_SEL>;
 			clock-names = "main";
 			memory-region = <&vpu_dma_reserved>;
+			mediatek,scpsys = <&scpsys>;
 		};
 
 		sysirq: interrupt-controller@10200620 {
