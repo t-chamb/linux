@@ -179,6 +179,7 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 	const struct mtk_mdp_fmt *fmt;
 	u32 max_w, max_h, align_w, align_h;
 	u32 min_w, min_h, org_w, org_h;
+	u32 bpl, min_bpl, max_bpl;
 	int i;
 
 	fmt = mtk_mdp_find_fmt(pix_mp->pixelformat, f->type);
@@ -238,16 +239,34 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 			    org_w, org_h, pix_mp->width, pix_mp->height);
 	pix_mp->num_planes = fmt->num_planes;
 
-	for (i = 0; i < pix_mp->num_planes; ++i) {
-		int bpl = (pix_mp->width * fmt->row_depth[i]) / 8;
-		int sizeimage = (pix_mp->width * pix_mp->height *
-			fmt->depth[i]) / 8;
+	/*
+	 * Lines may be longer than the image is wide, except in the block
+	 * format, whose layout is fixed by the decoder. The firmware sees such
+	 * a frame as one as wide as a line (mtk_mdp_frame_pitch_width()), so a
+	 * line has to meet the width alignment too. The pitch of the chroma
+	 * planes follows from the pitch of the luma plane.
+	 */
+	min_bpl = pix_mp->width * fmt->row_depth[0] / 8;
+	if (fmt->pixelformat == V4L2_PIX_FMT_MT21C) {
+		bpl = min_bpl;
+	} else {
+		max_bpl = max_w * fmt->row_depth[0] / 8;
+		bpl = clamp(pix_mp->plane_fmt[0].bytesperline, min_bpl, max_bpl);
+		bpl = round_up(bpl * 8 / fmt->row_depth[0], align_w) *
+		      fmt->row_depth[0] / 8;
+	}
 
-		pix_mp->plane_fmt[i].bytesperline = bpl;
+	for (i = 0; i < pix_mp->num_planes; ++i) {
+		u32 plane_bpl = bpl * fmt->row_depth[i] / fmt->row_depth[0];
+		u32 sizeimage = plane_bpl * pix_mp->height * fmt->depth[i] /
+				fmt->row_depth[i];
+
+		pix_mp->plane_fmt[i].bytesperline = plane_bpl;
 		if (pix_mp->plane_fmt[i].sizeimage < sizeimage)
 			pix_mp->plane_fmt[i].sizeimage = sizeimage;
-		mtk_mdp_dbg(2, "[%d] p%d, bpl:%d, sizeimage:%u (%u)", ctx->id,
-			    i, bpl, pix_mp->plane_fmt[i].sizeimage, sizeimage);
+		mtk_mdp_dbg(2, "[%d] p%d, bpl:%u, sizeimage:%u (%u)", ctx->id,
+			    i, plane_bpl, pix_mp->plane_fmt[i].sizeimage,
+			    sizeimage);
 	}
 
 	return fmt;
@@ -644,10 +663,8 @@ static int mtk_mdp_m2m_g_fmt_mplane(struct file *file, void *fh,
 		    pix_mp->width, pix_mp->height);
 
 	for (i = 0; i < pix_mp->num_planes; ++i) {
-		pix_mp->plane_fmt[i].bytesperline = (frame->width *
-			frame->fmt->row_depth[i]) / 8;
-		pix_mp->plane_fmt[i].sizeimage = (frame->width *
-			frame->height * frame->fmt->depth[i]) / 8;
+		pix_mp->plane_fmt[i].bytesperline = frame->pitch[i];
+		pix_mp->plane_fmt[i].sizeimage = frame->payload[i];
 
 		mtk_mdp_dbg(2, "[%d] p%d, bpl:%d, sizeimage:%d", ctx->id, i,
 			    pix_mp->plane_fmt[i].bytesperline,

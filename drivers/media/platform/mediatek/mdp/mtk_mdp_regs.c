@@ -73,6 +73,18 @@ u32 mtk_mdp_frame_plane_size(const struct mtk_mdp_frame *frame, unsigned int i)
 	return pitch * lines;
 }
 
+/*
+ * The firmware derives the pitch of every colour plane from the width of the
+ * frame. Its w_stride input has always been 0, and what it would make of
+ * another value is not known. A frame whose lines are longer than its width
+ * is therefore described as a frame as wide as one line, of which only the
+ * crop rectangle is used.
+ */
+static u32 mtk_mdp_frame_pitch_width(const struct mtk_mdp_frame *frame)
+{
+	return frame->pitch[0] * 8 / frame->fmt->row_depth[0];
+}
+
 void mtk_mdp_hw_set_input_addr(struct mtk_mdp_ctx *ctx,
 			       struct mtk_mdp_addr *addr)
 {
@@ -109,7 +121,7 @@ void mtk_mdp_hw_set_in_size(struct mtk_mdp_ctx *ctx)
 	/* Set input original size */
 	config->x = 0;
 	config->y = 0;
-	config->w = frame->width;
+	config->w = mtk_mdp_frame_pitch_width(frame);
 	config->h = frame->height;
 }
 
@@ -140,7 +152,7 @@ void mtk_mdp_hw_set_out_size(struct mtk_mdp_ctx *ctx)
 	config->crop_h = frame->crop.height;
 	config->x = 0;
 	config->y = 0;
-	config->w = frame->width;
+	config->w = mtk_mdp_frame_pitch_width(frame);
 	config->h = frame->height;
 }
 
