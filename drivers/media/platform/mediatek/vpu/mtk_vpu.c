@@ -616,7 +616,6 @@ int vpu_load_firmware(struct platform_device *pdev)
 		goto OUT_LOAD_FW;
 	}
 
-	vpu->fw_loaded = true;
 	/* boot up vpu */
 	vpu_cfg_writel(vpu, 0x1, VPU_RESET);
 
@@ -624,15 +623,19 @@ int vpu_load_firmware(struct platform_device *pdev)
 					       run->signaled,
 					       msecs_to_jiffies(INIT_TIMEOUT_MS)
 					       );
-	if (ret == 0) {
-		ret = -ETIME;
-		dev_err(dev, "wait vpu initialization timeout!\n");
-		goto OUT_LOAD_FW;
-	} else if (-ERESTARTSYS == ret) {
-		dev_err(dev, "wait vpu interrupted by a signal!\n");
+	if (ret <= 0) {
+		/* stop it, so that the next open tries again */
+		vpu_cfg_writel(vpu, 0x0, VPU_RESET);
+		if (ret == 0) {
+			ret = -ETIME;
+			dev_err(dev, "wait vpu initialization timeout!\n");
+		} else {
+			dev_err(dev, "wait vpu interrupted by a signal!\n");
+		}
 		goto OUT_LOAD_FW;
 	}
 
+	vpu->fw_loaded = true;
 	ret = 0;
 	dev_info(dev, "vpu is ready. Fw version %s\n", run->fw_ver);
 
