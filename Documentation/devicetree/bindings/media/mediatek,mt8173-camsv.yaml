@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt8173-camsv.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8173 CAMSV camera capture unit
+
+maintainers:
+  - Todd Chamberlain <todd.r.chamberlain@gmail.com>
+
+description:
+  The MT8173 has two CAMSV units. Each takes the pixel stream of one output
+  mux of the sensor interface (seninf, mux 3 for the first unit, mux 4 for
+  the second), cuts it with its own timing generator and writes it to memory
+  through a write DMA, without image processing. Each unit is described by
+  its own node. The DMA registers of both units lie in the first unit's
+  register page, at 0x208 for the first unit and at 0x228 for the second, so
+  each node has a separate "dma" register range and the ranges of the two
+  nodes overlap.
+
+properties:
+  compatible:
+    const: mediatek,mt8173-camsv
+
+  reg:
+    items:
+      - description:
+          Unit registers, with the timing generator at offset 0x400
+          (at least 0x450 bytes)
+      - description: IMGO_SV write DMA registers of this unit (0x20 bytes)
+
+  reg-names:
+    items:
+      - const: camsv
+      - const: dma
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: CAMSV clock gate
+      - description: Camera SMI clock gate
+      - description: Sensor TG clock gate
+      - description: Sensor interface clock gate
+
+  clock-names:
+    items:
+      - const: cam_sv
+      - const: cam_smi
+      - const: sen_tg
+      - const: sen_cam
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    minItems: 1
+    maxItems: 21
+    description:
+      IOMMU master ports of the write DMA, see
+      Documentation/devicetree/bindings/iommu/mediatek,iommu.yaml. The larb2
+      port used by the CAMSV DMA is not documented; listing every larb2
+      port keeps all of its writes translated.
+
+  mediatek,larb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The SMI local arbiter (larb2) the write DMA is connected to.
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description:
+          Input from the seninf output mux that feeds this unit.
+
+    required:
+      - port@0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+  - iommus
+  - ports
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mt8173-clk.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/memory/mt8173-larb-port.h>
+    #include <dt-bindings/power/mt8173-power.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        camsv@15009000 {
+            compatible = "mediatek,mt8173-camsv";
+            reg = <0 0x15009000 0 0x800>,
+                  <0 0x15009208 0 0x20>;
+            reg-names = "camsv", "dma";
+            interrupts = <GIC_SPI 214 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&imgsys CLK_IMG_CAM_SV>,
+                     <&imgsys CLK_IMG_CAM_SMI>,
+                     <&imgsys CLK_IMG_SEN_TG>,
+                     <&imgsys CLK_IMG_SEN_CAM>;
+            clock-names = "cam_sv", "cam_smi", "sen_tg", "sen_cam";
+            power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
+            mediatek,larb = <&larb2>;
+            iommus = <&iommu M4U_PORT_IMGO>, <&iommu M4U_PORT_RRZO>,
+                     <&iommu M4U_PORT_AAO>, <&iommu M4U_PORT_LCSO>,
+                     <&iommu M4U_PORT_ESFKO>, <&iommu M4U_PORT_IMGO_D>,
+                     <&iommu M4U_PORT_LSCI>, <&iommu M4U_PORT_LSCI_D>,
+                     <&iommu M4U_PORT_BPCI>, <&iommu M4U_PORT_BPCI_D>,
+                     <&iommu M4U_PORT_UFDI>, <&iommu M4U_PORT_IMGI>,
+                     <&iommu M4U_PORT_IMG2O>, <&iommu M4U_PORT_IMG3O>,
+                     <&iommu M4U_PORT_VIPI>, <&iommu M4U_PORT_VIP2I>,
+                     <&iommu M4U_PORT_VIP3I>, <&iommu M4U_PORT_LCEI>,
+                     <&iommu M4U_PORT_RB>, <&iommu M4U_PORT_RP>,
+                     <&iommu M4U_PORT_WR>;
+
+            ports {
+                #address-cells = <1>;
+                #size-cells = <0>;
+
+                port@0 {
+                    reg = <0>;
+
+                    camsv0_in: endpoint {
+                        remote-endpoint = <&seninf_mux3_out>;
+                    };
+                };
+            };
+        };
+
+        camsv@15009800 {
+            compatible = "mediatek,mt8173-camsv";
+            reg = <0 0x15009800 0 0x800>,
+                  <0 0x15009228 0 0x20>;
+            reg-names = "camsv", "dma";
+            interrupts = <GIC_SPI 215 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&imgsys CLK_IMG_CAM_SV>,
+                     <&imgsys CLK_IMG_CAM_SMI>,
+                     <&imgsys CLK_IMG_SEN_TG>,
+                     <&imgsys CLK_IMG_SEN_CAM>;
+            clock-names = "cam_sv", "cam_smi", "sen_tg", "sen_cam";
+            power-domains = <&spm MT8173_POWER_DOMAIN_ISP>;
+            mediatek,larb = <&larb2>;
+            iommus = <&iommu M4U_PORT_IMGO>, <&iommu M4U_PORT_RRZO>,
+                     <&iommu M4U_PORT_AAO>, <&iommu M4U_PORT_LCSO>,
+                     <&iommu M4U_PORT_ESFKO>, <&iommu M4U_PORT_IMGO_D>,
+                     <&iommu M4U_PORT_LSCI>, <&iommu M4U_PORT_LSCI_D>,
+                     <&iommu M4U_PORT_BPCI>, <&iommu M4U_PORT_BPCI_D>,
+                     <&iommu M4U_PORT_UFDI>, <&iommu M4U_PORT_IMGI>,
+                     <&iommu M4U_PORT_IMG2O>, <&iommu M4U_PORT_IMG3O>,
+                     <&iommu M4U_PORT_VIPI>, <&iommu M4U_PORT_VIP2I>,
+                     <&iommu M4U_PORT_VIP3I>, <&iommu M4U_PORT_LCEI>,
+                     <&iommu M4U_PORT_RB>, <&iommu M4U_PORT_RP>,
+                     <&iommu M4U_PORT_WR>;
+
+            ports {
+                #address-cells = <1>;
+                #size-cells = <0>;
+
+                port@0 {
+                    reg = <0>;
+
+                    camsv1_in: endpoint {
+                        remote-endpoint = <&seninf_mux4_out>;
+                    };
+                };
+            };
+        };
+    };
+...
