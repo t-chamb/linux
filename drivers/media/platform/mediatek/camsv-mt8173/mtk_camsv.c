@@ -1384,6 +1384,40 @@ static int camsv_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(camsv_status);
 
+static void camsv_dump_window(struct seq_file *s, const char *name,
+			      void __iomem *base, u32 from, u32 to)
+{
+	u32 off;
+
+	for (off = from; off < to; off += 16)
+		seq_printf(s, "%s+%03x: %08x %08x %08x %08x\n", name, off,
+			   readl(base + off), readl(base + off + 4),
+			   readl(base + off + 8), readl(base + off + 12));
+}
+
+/* Every word of the windows, INT_STATUS (0x00c) excepted */
+static int camsv_regs_show(struct seq_file *s, void *unused)
+{
+	struct mtk_camsv *cam = s->private;
+
+	if (pm_runtime_get_if_in_use(cam->dev) <= 0) {
+		seq_puts(s, "powered off\n");
+		return 0;
+	}
+
+	seq_printf(s, "top+000: %08x %08x %08x -------- (INT_STATUS skipped)\n",
+		   camsv_read(cam, 0x000), camsv_read(cam, 0x004),
+		   camsv_read(cam, 0x008));
+	camsv_dump_window(s, "top", cam->base, 0x010, 0x080);
+	camsv_dump_window(s, "top", cam->base, 0x400, 0x450);
+	camsv_dump_window(s, "dma", cam->dma, 0x000, 0x020);
+
+	pm_runtime_put(cam->dev);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(camsv_regs);
+
 /* -----------------------------------------------------------------------------
  * Platform driver
  */
@@ -1494,6 +1528,8 @@ static int camsv_probe(struct platform_device *pdev)
 	cam->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("status", 0400, cam->debugfs, cam,
 			    &camsv_status_fops);
+	debugfs_create_file("regs", 0400, cam->debugfs, cam,
+			    &camsv_regs_fops);
 
 	return 0;
 
