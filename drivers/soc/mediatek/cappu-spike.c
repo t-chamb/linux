@@ -2,12 +2,12 @@
 /*
  * Bring-up aid for the Xiaomi Mi Pad 3, not for upstream.
  *
- * The stock LK hands over with the TOPRGU watchdog disabled, so a kernel that hangs
- * before userspace sits forever. Arm it the way the stock kernel runs it, with the
- * external (PMIC) reset on: a bare-metal canary showed that reset is clean and keeps
- * DRAM intact, so LineageOS then reads the ramoops console zone (0 bit errors in 4 KB).
- * Without the external reset the board stays stuck with no preloader on USB. mtk_wdt
- * finds it running when it probes and keeps it fed from then on.
+ * The stock LK hands over with the TOPRGU watchdog running in its own setting (two
+ * stages of 15 s, WDT_MODE 0x5d). Arm it the way the stock kernel runs it, one stage
+ * with the external (PMIC) reset on: a bare-metal canary showed that reset is clean
+ * and keeps DRAM intact, so LineageOS then reads the ramoops console zone (0 bit
+ * errors in 4 KB). Without the external reset the board stays stuck with no preloader
+ * on USB. mtk_wdt finds it running when it probes and keeps it fed from then on.
  *
  * The preloader tells a restart from a start by the "auto restart" bit of the mode
  * register (the stock kernel sets it in wdt_arch_reset(); mainline calls the same bit
@@ -17,6 +17,20 @@
  * either way). With it LK reports "wdt_by_pass_pwk" and boots. mtk_wdt keeps the bit
  * through its own writes of the register, so setting it here covers restart, panic
  * and the watchdog's own reset.
+ *
+ * That bit has a second effect. A reset by the watchdog's timeout with it set is what
+ * the preloader hands to LK as an abnormal boot, and LK then runs its crash dump
+ * (kedump_mini) before it looks at anything else: it takes the stock kernel's
+ * mini-dump record at 0x444f0000 and copies what that points to into the expdb
+ * partition. On 2026-11-26, after a hang of this kernel and the watchdog's reset, LK
+ * did not come back from that: its own watchdog reset it 36.0 s after the preloader
+ * had left, which is again such a reset, twelve times in a row, until a software
+ * reset from the preloader's download mode broke the chain. The record was the stock
+ * kernel's, left in memory from its last boot; where in the dump LK stops is not
+ * known. LK skips the dump when the record's first byte is 0x81, which is what it
+ * writes there itself after a dump ("already dumped in lk"), so that byte is written
+ * at every start of this kernel. The stock kernel writes its record anew when it
+ * boots.
  */
 #include <linux/moduleparam.h>
 #include <linux/delay.h>
@@ -45,7 +59,13 @@
 #define WDT_LENGTH_KEY		0x8
 #define WDT_RST			0x08
 #define WDT_RST_RELOAD		0x1971
+#define WDT_STA			0x0c
+#define WDT_NONRST		0x20
+#define WDT_NONRST2		0x24
 #define CAPPU_WDT_TIMEOUT_S	31
+
+#define CAPPU_MINIDUMP_BASE	0x444f0000	/* reserved, no-map, in the board's DTS */
+#define CAPPU_MINIDUMP_DONE	0x81
 
 static void __iomem *cappu_wdt;
 
@@ -60,8 +80,42 @@ static u32 cappu_watchdog_arm(void)
 	return before;
 }
 
+/*
+ * For a test only: 1 puts the first byte of the mini-dump record back to what the
+ * stock kernel writes there, so that LK runs its crash dump after the next watchdog reset;
+ * 0 marks it as dumped again. /sys/module/cappu_spike/parameters/lk_dump
+ */
+static bool cappu_lk_dump;
+
+static int cappu_lk_dump_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	u8 *dump;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	dump = memremap(CAPPU_MINIDUMP_BASE, PAGE_SIZE, MEMREMAP_WB);
+	if (!dump)
+		return -ENOMEM;
+	/* 0x7f: the record is an ELF header; the mark of an earlier boot stays in DRAM */
+	dump[0] = on ? 0x7f : CAPPU_MINIDUMP_DONE;
+	pr_info("cappu-spike: mini-dump record's first byte set to 0x%02x\n", dump[0]);
+	memunmap(dump);
+	cappu_lk_dump = on;
+	return 0;
+}
+
+static const struct kernel_param_ops cappu_lk_dump_ops = {
+	.set = cappu_lk_dump_set,
+	.get = param_get_bool,
+};
+module_param_cb(lk_dump, &cappu_lk_dump_ops, &cappu_lk_dump, 0644);
+
 static int __init cappu_spike_arm_watchdog(void)
 {
+	u8 *dump;
+
 	if (!of_machine_is_compatible("xiaomi,cappu"))
 		return 0;
 
@@ -69,8 +123,19 @@ static int __init cappu_spike_arm_watchdog(void)
 	if (!cappu_wdt)
 		return -ENOMEM;
 
-	pr_info("cappu-spike: watchdog armed, %d s, external reset (WDT_MODE was 0x%08x)\n",
-		CAPPU_WDT_TIMEOUT_S, cappu_watchdog_arm());
+	pr_info("cappu-spike: watchdog armed, %d s, external reset (WDT_MODE was 0x%08x, status 0x%08x, nonrst 0x%08x 0x%08x)\n",
+		CAPPU_WDT_TIMEOUT_S, cappu_watchdog_arm(), readl(cappu_wdt + WDT_STA),
+		readl(cappu_wdt + WDT_NONRST), readl(cappu_wdt + WDT_NONRST2));
+
+	dump = memremap(CAPPU_MINIDUMP_BASE, PAGE_SIZE, MEMREMAP_WB);
+	if (dump) {
+		pr_info("cappu-spike: mini-dump record at %#x starts with 0x%02x, marked as dumped for LK\n",
+			CAPPU_MINIDUMP_BASE, dump[0]);
+		dump[0] = CAPPU_MINIDUMP_DONE;
+		memunmap(dump);
+	} else {
+		pr_warn("cappu-spike: cannot map the mini-dump record: a watchdog reset may loop in LK\n");
+	}
 	return 0;
 }
 early_initcall(cappu_spike_arm_watchdog);
@@ -322,9 +387,10 @@ static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, vo
 	 * After the watchdog core's own notifier, which stops the watchdog: from here
 	 * to the end of a power-off nothing else would notice a hang (see
 	 * cappu_power_off()). A halt is the same dark tablet, and is what a power-off
-	 * turns into when the kernel finds no handler for it.
+	 * turns into when the kernel finds no handler for it. A restart has the
+	 * shutdown of every device still ahead of it.
 	 */
-	if ((code == SYS_POWER_OFF || code == SYS_HALT) && cappu_wdt)
+	if (cappu_wdt)
 		cappu_watchdog_arm();
 	if (!cappu_rtc_regmap || code != SYS_RESTART || !cmd)
 		return NOTIFY_DONE;
