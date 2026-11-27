@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/samsung,s5k3l8.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S5K3L8 Image Sensor
+
+description:
+  Samsung S5K3L8 is a 13MP image sensor. The sensor is controlled over a
+  serial camera control bus protocol, the widest supported output image
+  frame size is 4208x3120 at 30 frames per second, data output format is
+  RAW10 transferred over 4-lane MIPI D-PHY interface.
+
+maintainers:
+  - Todd Chamberlain <todd.r.chamberlain@gmail.com>
+
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
+properties:
+  compatible:
+    const: samsung,s5k3l8
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    description: MCLK supply clock, 24 MHz.
+    maxItems: 1
+
+  reset-gpios:
+    description: Active low GPIO connected to RESET pad of the sensor.
+    maxItems: 1
+
+  afvdd-supply:
+    description: Autofocus actuator voltage supply of the module, 2.8 volts.
+
+  vdda-supply:
+    description: Analogue voltage supply, 2.8 volts.
+
+  vddd-supply:
+    description: Digital core voltage supply, 1.2 volts.
+
+  vddio-supply:
+    description: Digital I/O voltage supply, 1.8 volts.
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    additionalProperties: false
+
+    properties:
+      endpoint:
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
+
+        properties:
+          data-lanes:
+            items:
+              - const: 1
+              - const: 2
+              - const: 3
+              - const: 4
+
+          link-frequencies:
+            description:
+              562 MHz for the 30 frames per second modes, 400 MHz for the
+              15 frames per second full size mode.
+            minItems: 1
+            maxItems: 2
+            items:
+              enum: [562000000, 400000000]
+
+        required:
+          - link-frequencies
+
+required:
+  - compatible
+  - reg
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+      #include <dt-bindings/gpio/gpio.h>
+
+      i2c {
+          #address-cells = <1>;
+          #size-cells = <0>;
+
+          camera@2d {
+              compatible = "samsung,s5k3l8";
+              reg = <0x2d>;
+              clocks = <&seninf 0>;
+              assigned-clocks = <&seninf 0>;
+              assigned-clock-rates = <24000000>;
+              reset-gpios = <&pio 15 GPIO_ACTIVE_LOW>;
+              vdda-supply = <&vreg_2p8>;
+              vddd-supply = <&vreg_1p2>;
+              vddio-supply = <&vreg_1p8>;
+              orientation = <1>;
+
+              port {
+                  endpoint {
+                      data-lanes = <1 2 3 4>;
+                      link-frequencies = /bits/ 64 <562000000>;
+                      remote-endpoint = <&seninf_csi0_in>;
+                  };
+              };
+          };
+      };
+...
