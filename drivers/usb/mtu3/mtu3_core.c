@@ -1029,6 +1029,70 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 	return false;
 }
 
+/*
+ * A system sleep with a gadget bound is a disconnect: the pull-up goes away for the
+ * duration, and the host enumerates the gadget again afterwards.
+ *
+ * It has to be a disconnect for the port as well. Powering the port down
+ * (SSUSB_U2_PORT_PDN) and gating the clocks stops its MAC where it is, and it goes on
+ * from there after the sleep. That is how a runtime suspend keeps a suspended link.
+ * But here the pull-up is taken away whatever the bus is doing, and when that
+ * happens while the host is in the high-speed handshake of a bus reset, the MAC is
+ * still in that handshake after the sleep, with a host that sees nothing attached
+ * any more and will never finish it. In that state it does not put the pull-up on
+ * the line whatever SOFT_CONN says, so the host never sees a connect either: the
+ * gadget is gone until something resets the MAC. Nothing short of that brings it
+ * back (not the pull-up, the session bit, the VBUS comparator, the port power-down
+ * or the PHY's suspend line); disabling the port does (USB20_OPSTATE back to 0).
+ *
+ * Seen on an MT8173 (dual-role, USB 2.0 only) with a Linux host, which resets the
+ * port a second time right after its first GET_DESCRIPTOR: taking the port down
+ * 3.5 ms after that SETUP packet left the gadget dead (USB20_OPSTATE 0x8, the line
+ * at SE0) within ten attempts every time it was tried; natural timing hit it once
+ * in some thirty suspends that started during an enumeration.
+ *
+ * So disable the port for the sleep, which puts its MAC into reset, and start the
+ * device side from scratch afterwards, as a role switch does. The link interrupt
+ * that would have reported the disconnect cannot come from a MAC in reset: do what
+ * its handler does.
+ */
+static void mtu3_dev_sleep(struct mtu3 *mtu)
+{
+	unsigned long flags;
+	bool connected;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	mtu3_intr_disable(mtu);
+	if (mtu->softconnect)
+		mtu3_dev_on_off(mtu, 0);
+	mtu3_device_disable(mtu);
+
+	connected = mtu->connected;
+	mtu->connected = 0;
+	mtu->g.speed = USB_SPEED_UNKNOWN;
+	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+	mtu3_gadget_disconnect(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	/* the reference mtu3_link_isr() took when the link came up */
+	if (connected)
+		pm_runtime_put(mtu->dev);
+}
+
+static void mtu3_dev_wake(struct mtu3 *mtu)
+{
+	unsigned long flags;
+
+	/* the clocks of a port taken out of reset need their time: not under the lock */
+	if (mtu3_device_enable(mtu))
+		dev_warn(mtu->dev, "clocks not stable after the sleep\n");
+
+	/* a disabled port loses its USB2 CSRs: all of what mtu3_start() does */
+	spin_lock_irqsave(&mtu->lock, flags);
+	mtu3_start(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+}
+
 int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
@@ -1040,11 +1104,10 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (mtu->connected && PMSG_IS_AUTO(msg))
 		return -EBUSY;
 
-	/* Perform soft disconnect for system suspend */
-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
-		mtu3_dev_on_off(mtu, 0);
-
-	mtu3_dev_suspend(mtu);
+	if (PMSG_IS_AUTO(msg))
+		mtu3_dev_suspend(mtu);
+	else if (mtu->is_active)
+		mtu3_dev_sleep(mtu);
 	synchronize_irq(mtu->irq);
 
 	return 0;
@@ -1057,11 +1120,10 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 	if (!mtu->gadget_driver)
 		return 0;
 
-	mtu3_dev_resume(mtu);
-
-	/* Restore soft connect for system resume */
-	if (mtu->softconnect && !PMSG_IS_AUTO(msg))
-		mtu3_dev_on_off(mtu, 1);
+	if (PMSG_IS_AUTO(msg))
+		mtu3_dev_resume(mtu);
+	else if (mtu->is_active)
+		mtu3_dev_wake(mtu);
 
 	return 0;
 }
