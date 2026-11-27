@@ -691,7 +691,6 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		mtk_mdp_err("[%d] try_fmt failed, type:%d", ctx->id, f->type);
 		return -EINVAL;
 	}
-	frame->fmt = fmt;
 
 	vq = v4l2_m2m_get_vq(ctx->m2m_ctx, f->type);
 	if (vb2_is_streaming(vq)) {
@@ -699,6 +698,7 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		return -EBUSY;
 	}
 
+	frame->fmt = fmt;
 	pix_mp = &f->fmt.pix_mp;
 	for (i = 0; i < frame->fmt->num_planes; i++) {
 		frame->payload[i] = pix_mp->plane_fmt[i].sizeimage;
