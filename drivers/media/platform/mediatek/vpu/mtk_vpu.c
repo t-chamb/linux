@@ -8,11 +8,13 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/dma-mapping.h>
@@ -59,6 +61,13 @@
 #define VPU_DMEM_EXT1_ADDR	0x0018
 #define HOST_TO_VPU		0x0024
 #define VPU_IDLE_REG		0x002C
+
+/*
+ * SCPSYS (SPM) register that powers the TCM SRAM: one power-down bit per
+ * 32 KB bank of the 128 KB that PTCM and DTCM use.
+ */
+#define SPM_MD32_SRAM_CON	0x02c8
+#define MD32_SRAM_PDN		GENMASK(3, 0)
 #define VPU_INT_STATUS		0x0034
 #define VPU_PC_REG		0x0060
 #define VPU_SP_REG		0x0064
@@ -808,6 +817,26 @@ static irqreturn_t vpu_irq_handler(int irq, void *priv)
 #ifdef CONFIG_DEBUG_FS
 static struct dentry *vpu_debugfs;
 #endif
+/*
+ * Power the TCM SRAM. ChromeOS firmware leaves it on, other firmware leaves it
+ * powered down: then every write to the TCM is lost and the VPU boots from an
+ * SRAM full of zeros.
+ */
+static int vpu_sram_power_on(struct mtk_vpu *vpu)
+{
+	struct regmap *scpsys;
+
+	scpsys = syscon_regmap_lookup_by_phandle_optional(vpu->dev->of_node,
+							  "mediatek,scpsys");
+	if (IS_ERR(scpsys))
+		return dev_err_probe(vpu->dev, PTR_ERR(scpsys),
+				     "cannot get the SCPSYS syscon\n");
+	if (!scpsys)
+		return 0;
+
+	return regmap_clear_bits(scpsys, SPM_MD32_SRAM_CON, MD32_SRAM_PDN);
+}
+
 static int mtk_vpu_probe(struct platform_device *pdev)
 {
 	struct mtk_vpu *vpu;
@@ -860,6 +889,10 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 		dev_err(dev, "enable vpu clock failed\n");
 		goto workqueue_destroy;
 	}
+
+	ret = vpu_sram_power_on(vpu);
+	if (ret)
+		goto disable_vpu_clk;
 
 	dev_dbg(dev, "vpu ipi init\n");
 	ret = vpu_ipi_init(vpu);
