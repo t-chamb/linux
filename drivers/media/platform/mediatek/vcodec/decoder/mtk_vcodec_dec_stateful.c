@@ -195,6 +195,46 @@ static void mtk_vdec_queue_res_chg_event(struct mtk_vcodec_dec_ctx *ctx)
 	v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
 }
 
+/*
+ * The bitstream in an OUTPUT buffer, which starts data_offset bytes into the
+ * plane. The decoders take a bitstream at a 64-byte aligned address only (see
+ * vdec_if_decode()), so one that data_offset moves off that alignment is
+ * copied to the start of a buffer of the driver's.
+ */
+static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
+			   struct vb2_v4l2_buffer *src_buf,
+			   struct mtk_vcodec_mem *bs)
+{
+	struct vb2_plane *plane = &src_buf->vb2_buf.planes[0];
+	struct mtk_vcodec_mem *copy = &ctx->bs_copy;
+
+	bs->va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
+	if (!bs->va)
+		return -EFAULT;
+	bs->va += plane->data_offset;
+	bs->dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0) +
+		       plane->data_offset;
+	bs->size = plane->bytesused - plane->data_offset;
+
+	if (IS_ALIGNED(bs->dma_addr, 64))
+		return 0;
+
+	if (copy->size < bs->size) {
+		if (copy->va)
+			mtk_vcodec_mem_free(ctx, copy);
+		copy->size = ALIGN(bs->size, SZ_64K);
+		if (mtk_vcodec_mem_alloc(ctx, copy)) {
+			copy->size = 0;
+			return -ENOMEM;
+		}
+	}
+	memcpy(copy->va, bs->va, bs->size);
+	bs->va = copy->va;
+	bs->dma_addr = copy->dma_addr;
+
+	return 0;
+}
+
 static int mtk_vdec_flush_decoder(struct mtk_vcodec_dec_ctx *ctx)
 {
 	bool res_chg;
@@ -361,10 +401,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 	src_buf_info =
 		container_of(src_buf, struct mtk_video_dec_buf, m2m_buf.vb);
 
-	buf.va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
-	buf.dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
-	buf.size = (size_t)src_buf->vb2_buf.planes[0].bytesused;
-	if (!buf.va) {
+	if (mtk_vdec_get_bs(ctx, src_buf, &buf)) {
 		v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
 		mtk_v4l2_vdec_err(ctx, "[%d] id=%d src_addr is NULL!!", ctx->id,
 				  src_buf->vb2_buf.index);
@@ -452,9 +489,15 @@ void mtk_vdec_stateful_find_header(struct mtk_vcodec_dec_ctx *ctx)
 		if (!src_buf || src_buf == &ctx->empty_flush_buf.vb)
 			return;
 
-		src_mem.va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
-		src_mem.dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
-		src_mem.size = (size_t)src_buf->vb2_buf.planes[0].bytesused;
+		ret = mtk_vdec_get_bs(ctx, src_buf, &src_mem);
+		if (ret) {
+			mtk_v4l2_vdec_err(ctx, "[%d] id=%d no bitstream: %d", ctx->id,
+					  src_buf->vb2_buf.index, ret);
+			src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+			src_buf->sequence = ctx->out_sequence++;
+			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+			continue;
+		}
 		mtk_v4l2_vdec_dbg(2, ctx, "[%d] buf id=%d va=%p dma=%pad size=%zx", ctx->id,
 				  src_buf->vb2_buf.index, src_mem.va, &src_mem.dma_addr,
 				  src_mem.size);

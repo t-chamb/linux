@@ -217,6 +217,8 @@ void mtk_vdec_lock(struct mtk_vcodec_dec_ctx *ctx)
 void mtk_vcodec_dec_release(struct mtk_vcodec_dec_ctx *ctx)
 {
 	vdec_if_deinit(ctx);
+	if (ctx->bs_copy.va)
+		mtk_vcodec_mem_free(ctx, &ctx->bs_copy);
 	ctx->state = MTK_STATE_FREE;
 }
 
