@@ -39,7 +39,7 @@
  * with 48 bytes left in its 64 KiB-rounded buffer made it fault on the first
  * byte of the next page (larb1 port 3, VLD) when that page was not mapped.
  */
-#define H264_BS_TAIL				SZ_4K
+#define H264_BS_TAIL				MTK_VDEC_BS_TAIL
 
 #define MB_UNIT_LEN				16
 
