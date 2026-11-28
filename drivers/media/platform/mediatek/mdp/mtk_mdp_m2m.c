@@ -1154,20 +1154,20 @@ static int mtk_mdp_m2m_open(struct file *file)
 		goto error_m2m_ctx;
 	}
 	ctx->fh.m2m_ctx = ctx->m2m_ctx;
-	if (mdp->ctx_num++ == 0) {
-		ret = vpu_load_firmware(mdp->vpu_dev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"vpu_load_firmware failed %d\n", ret);
-			goto err_load_vpu;
-		}
+	mdp->ctx_num++;
+	/* at every open: a VPU reset stops the firmware that other contexts had */
+	ret = vpu_load_firmware(mdp->vpu_dev);
+	if (ret < 0) {
+		dev_err(&mdp->pdev->dev,
+			"vpu_load_firmware failed %d\n", ret);
+		goto err_load_vpu;
+	}
 
-		ret = mtk_mdp_vpu_register(mdp->pdev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"mdp_vpu register failed %d\n", ret);
-			goto err_load_vpu;
-		}
+	ret = mtk_mdp_vpu_register(mdp->pdev);
+	if (ret < 0) {
+		dev_err(&mdp->pdev->dev,
+			"mdp_vpu register failed %d\n", ret);
+		goto err_load_vpu;
 	}
 
 	list_add(&ctx->list, &mdp->ctx_list);
