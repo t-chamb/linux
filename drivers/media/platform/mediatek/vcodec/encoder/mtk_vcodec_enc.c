@@ -307,6 +307,16 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 		max_height = MTK_VENC_HD_MAX_H;
 	}
 
+	/*
+	 * The H.264 encoder also takes frames in portrait orientation, up to
+	 * the landscape maximum turned by 90 degrees: MediaTek's own Android
+	 * software for MT8173 advertised it as able to swap width and height.
+	 * Clients that rotate frames before encoding them rely on that.
+	 */
+	if (ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 &&
+	    pix_fmt_mp->height > pix_fmt_mp->width)
+		swap(max_width, max_height);
+
 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
 
