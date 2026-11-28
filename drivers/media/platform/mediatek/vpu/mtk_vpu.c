@@ -688,6 +688,12 @@ int vpu_load_firmware(struct platform_device *pdev)
 
 	mutex_lock(&vpu->vpu_mutex);
 
+	/* another client may have loaded it while the mutex was dropped */
+	if (vpu->fw_loaded) {
+		ret = 0;
+		goto OUT_LOAD_FW;
+	}
+
 	run->signaled = false;
 	dev_dbg(vpu->dev, "firmware request\n");
 	/* Downloading program firmware to device*/
