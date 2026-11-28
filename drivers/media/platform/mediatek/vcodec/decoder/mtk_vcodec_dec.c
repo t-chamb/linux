@@ -974,6 +974,7 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 			if (ctx->has_stopped)
 				vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
 			WRITE_ONCE(ctx->is_flushing, false);
+			ctx->out_sequence = 0;
 		} else {
 			if (ctx->is_flushing && !ctx->res_chg_pending) {
 				struct v4l2_m2m_buffer *b, *n;
@@ -988,6 +989,7 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 				WRITE_ONCE(ctx->is_flushing, false);
 			}
 			ctx->res_chg_pending = false;
+			ctx->cap_sequence = 0;
 		}
 		WRITE_ONCE(ctx->has_stopped, false);
 	}

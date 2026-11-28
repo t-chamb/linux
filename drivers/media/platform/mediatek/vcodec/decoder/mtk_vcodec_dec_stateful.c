@@ -80,6 +80,7 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_dec_ctx *ctx)
 				  ctx->id, disp_frame_buffer->status,
 				  vb->vb2_buf.index, dstbuf->queued_in_vb2);
 
+		vb->sequence = ctx->cap_sequence++;
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_DONE);
 		ctx->decoded_frame_cnt++;
 	}
@@ -349,6 +350,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 		WRITE_ONCE(ctx->has_stopped, true);
 		WRITE_ONCE(ctx->is_flushing, false);
 		mutex_unlock(&ctx->lock);
+		dst_buf->sequence = ctx->cap_sequence++;
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
 		v4l2_event_queue_fh(&ctx->fh, &ev_eos);
 		clean_free_buffer(ctx);
@@ -390,6 +392,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 			src_buf_info->error = true;
 			mutex_unlock(&ctx->lock);
 		}
+		src_buf->sequence = ctx->out_sequence++;
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
 	} else if (!res_chg) {
 		/*
@@ -397,6 +400,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 		 * when decode success without resolution change
 		 */
 		src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+		src_buf->sequence = ctx->out_sequence++;
 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
 	}
 
@@ -465,6 +469,7 @@ void mtk_vdec_stateful_find_header(struct mtk_vcodec_dec_ctx *ctx)
 			 */
 
 			src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+			src_buf->sequence = ctx->out_sequence++;
 			if (ret == -EIO) {
 				mtk_v4l2_vdec_err(ctx,
 						  "[%d] Unrecoverable error in vdec_if_decode.",

@@ -185,6 +185,8 @@ struct mtk_vcodec_dec_request {
  * @xfer_func: enum v4l2_xfer_func, colorspace transfer function
  *
  * @decoded_frame_cnt: number of decoded frames
+ * @out_sequence: sequence number of the next OUTPUT buffer to be returned
+ * @cap_sequence: sequence number of the next CAPTURE buffer to be returned
  * @lock: protect variables accessed by V4L2 threads and worker thread such as
  *	  mtk_video_dec_buf.
  * @hw_id: hardware index used to identify different hardware.
@@ -233,6 +235,8 @@ struct mtk_vcodec_dec_ctx {
 	enum v4l2_xfer_func xfer_func;
 
 	int decoded_frame_cnt;
+	u32 out_sequence;
+	u32 cap_sequence;
 	struct mutex lock;
 	int hw_id;
 
