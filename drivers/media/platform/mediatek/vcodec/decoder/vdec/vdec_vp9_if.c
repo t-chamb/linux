@@ -187,6 +187,7 @@ struct vdec_vp9_vsi {
  *	    frame
  * @mem : instance memory information
  * @sf_bs_copy : the sub-frame of a super frame that is being decoded
+ * @need_key : skip frames up to a key frame (at the start and after a reset)
  */
 struct vdec_vp9_inst {
 	struct mtk_vcodec_mem mv_buf;
@@ -204,6 +205,7 @@ struct vdec_vp9_inst {
 	unsigned int total_frm_cnt;
 	struct mtk_vcodec_mem mem;
 	struct mtk_vcodec_mem sf_bs_copy;
+	bool need_key;
 };
 
 static bool vp9_is_sf_ref_fb(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -835,6 +837,7 @@ static int vdec_vp9_init(struct mtk_vcodec_dec_ctx *ctx)
 	inst->vsi = (struct vdec_vp9_vsi *)inst->vpu.vsi;
 
 	inst->vsi->show_frame |= BIT(3);
+	inst->need_key = true;
 
 	init_all_fb_lists(inst);
 
@@ -889,6 +892,27 @@ static int vp9_copy_sub_frame(struct vdec_vp9_inst *inst,
 	return 0;
 }
 
+/*
+ * Does the buffer start with a key frame? A super frame starts with its first
+ * frame. The uncompressed header begins with frame_marker (2 bits), the
+ * profile (2 bits, and a reserved bit for profile 3), show_existing_frame and
+ * frame_type, which is 0 for a key frame.
+ */
+static bool vp9_is_key_frame(const struct mtk_vcodec_mem *bs)
+{
+	const u8 *p = bs->va;
+	unsigned int bit = 4;
+
+	if (!bs->size || (p[0] >> 6) != 2)
+		return false;
+	if (((p[0] >> 4) & 3) == 3)
+		bit++;
+	if (p[0] & BIT(7 - bit))
+		return false;
+
+	return !(p[0] & BIT(6 - bit));
+}
+
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
@@ -904,6 +928,7 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if ((bs == NULL) && (fb == NULL)) {
 		mtk_vdec_debug(inst->ctx, "[EOS]");
 		vp9_reset(inst);
+		inst->need_key = true;
 		return ret;
 	}
 
@@ -913,6 +938,20 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	}
 
 	mtk_vdec_debug(inst->ctx, "Input BS Size = %zu", bs->size);
+
+	/*
+	 * After a reset the firmware has no reference frames, and given an
+	 * inter frame it reports a bogus frame size and super frame layout.
+	 */
+	if (inst->need_key) {
+		if (!vp9_is_key_frame(bs)) {
+			mtk_vdec_debug(inst->ctx, "frame skipped, waiting for a key frame");
+			if (fb)
+				vp9_add_to_fb_free_list(inst, fb);
+			return 0;
+		}
+		inst->need_key = false;
+	}
 
 	/* the firmware gets the first bytes of the buffer the last sub-frame was in */
 	hdr = bs->va;
