@@ -542,6 +542,9 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 	ret = mtk_mdp_vpu_process(&ctx->vpu);
 	if (ret) {
 		dev_err(&mdp->pdev->dev, "processing failed: %d", ret);
+		/* replies and messages are out of step: no more jobs */
+		if (ret == -EPROTO)
+			mtk_mdp_ctx_state_lock_set(ctx, MTK_MDP_CTX_ERROR);
 		goto worker_end;
 	}
 
