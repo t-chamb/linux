@@ -24,6 +24,11 @@
 #define NAL_H264_SUBSET_SPS			0x0f
 #define NAL_TYPE(value)				((value) & 0x1F)
 
+/* slice_type modulo 5 */
+#define H264_SLICE_B				1
+#define H264_SLICE_I				2
+#define H264_SLICE_SI				4
+
 #define BUF_PREDICTION_SZ			(32 * 1024)
 
 /* the decoder reads the bitstream from a 16-byte aligned address */
@@ -133,6 +138,9 @@ struct vdec_h264_vsi {
  * @bs_copy  : aligned copy of a NAL unit that is not aligned in the bitstream
  *	       buffer, or of the slices of a picture with other NAL units
  *	       between them
+ * @need_key : skip pictures up to an IDR or I picture (after a flush)
+ * @skip_b   : skip B pictures up to the next P or I picture (after an I
+ *	       picture that ended a skip)
  */
 struct vdec_h264_inst {
 	unsigned int num_nalu;
@@ -142,6 +150,8 @@ struct vdec_h264_inst {
 	struct vdec_vpu_inst vpu;
 	struct vdec_h264_vsi *vsi;
 	struct mtk_vcodec_mem bs_copy;
+	bool need_key;
+	bool skip_b;
 };
 
 static unsigned int get_mv_buf_size(unsigned int width, unsigned int height)
@@ -299,6 +309,7 @@ static int vdec_h264_init(struct mtk_vcodec_dec_ctx *ctx)
 	}
 
 	inst->vsi = (struct vdec_h264_vsi *)inst->vpu.vsi;
+	inst->need_key = true;
 	err = allocate_prediction_buf(inst);
 	if (err)
 		goto error_deinit;
@@ -519,6 +530,86 @@ static bool vdec_h264_first_slice(const u8 *buf, const struct h264_nal *nal)
 }
 
 /*
+ * The slice_type of a slice, from the NAL unit (at its header byte) of len
+ * bytes, or -1 if it cannot be read.
+ */
+static int vdec_h264_slice_type(const u8 *nal, size_t len)
+{
+	unsigned int avail = 0, zeros = 0, i, k;
+	u64 bits = 0;
+	int val = -1;
+
+	/* the start of the RBSP, without emulation prevention bytes */
+	for (i = 1; i < len && avail < 64; i++) {
+		if (zeros >= 2 && nal[i] == 3) {
+			zeros = 0;
+			continue;
+		}
+		zeros = nal[i] ? 0 : zeros + 1;
+		bits |= (u64)nal[i] << (56 - avail);
+		avail += 8;
+	}
+
+	/* first_mb_in_slice, then slice_type, both ue(v) */
+	for (k = 0; k < 2; k++) {
+		unsigned int n;
+
+		if (!bits)
+			return -1;
+		n = 2 * (64 - fls64(bits)) + 1;
+		if (n > avail)
+			return -1;
+		val = (bits >> (64 - n)) - 1;
+		bits <<= n;
+		avail -= n;
+	}
+
+	return val;
+}
+
+/*
+ * After a flush (a drain, a seek or a resolution change) the firmware has no
+ * reference frames, and a picture that needs one makes it time out after a
+ * second. Enough timeouts leave it unable to decode anything until the next
+ * reboot. Pictures are therefore skipped up to a point decoding can resume
+ * from: an IDR picture, or an I picture. After an I picture, B pictures are
+ * also skipped up to the next P or I picture, as in an open GOP the B pictures
+ * that follow it can refer to pictures from before it.
+ */
+static bool vdec_h264_want_picture(struct vdec_h264_inst *inst, const u8 *buf,
+				   const struct h264_nal *slice)
+{
+	int type;
+
+	if (NAL_TYPE(slice->hdr) == NAL_IDR_SLICE) {
+		inst->need_key = false;
+		inst->skip_b = false;
+		return true;
+	}
+	if (!inst->need_key && !inst->skip_b)
+		return true;
+
+	type = vdec_h264_slice_type(buf + slice->start + 3,
+				    slice->end - slice->start - 3);
+	if (type < 0)
+		return !inst->need_key;
+	type %= 5;
+
+	if (inst->need_key) {
+		if (type != H264_SLICE_I && type != H264_SLICE_SI)
+			return false;
+		inst->need_key = false;
+		inst->skip_b = true;
+		return true;
+	}
+	if (type == H264_SLICE_B)
+		return false;
+	inst->skip_b = false;
+
+	return true;
+}
+
+/*
  * Copy the slices of a picture between start and end, without the other NAL
  * units among them, to bs_copy.
  */
@@ -573,8 +664,10 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	*res_chg = false;
 
 	/* bs NULL means flush decoder */
-	if (!bs)
+	if (!bs) {
+		inst->need_key = true;
 		return vpu_dec_reset(&inst->vpu);
+	}
 
 	/* the NAL units up to the end of the slices of the first picture */
 	for (;;) {
@@ -624,7 +717,7 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			break;
 	}
 
-	if (in_pic) {
+	if (in_pic && vdec_h264_want_picture(inst, bs->va, &pic)) {
 		fb_given = true;
 		if (gaps) {
 			struct mtk_vcodec_mem copy;
@@ -643,6 +736,8 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		}
 		if (err)
 			goto err_free_fb_out;
+	} else if (in_pic) {
+		mtk_vdec_debug(inst->ctx, "picture skipped, waiting for a keyframe");
 	}
 
 	/* anything after the picture that belongs to another access unit */
