@@ -254,10 +254,6 @@ static int mtk_vdec_pic_info_update(struct mtk_vcodec_dec_ctx *ctx)
 	    ctx->picinfo.cap_fourcc != 0)
 		mtk_vdec_update_fmt(ctx, ctx->picinfo.cap_fourcc);
 
-	if (ctx->last_decoded_picinfo.pic_w == ctx->picinfo.pic_w ||
-	    ctx->last_decoded_picinfo.pic_h == ctx->picinfo.pic_h)
-		return 0;
-
 	mtk_v4l2_vdec_dbg(1, ctx, "[%d]-> new(%d,%d), old(%d,%d), real(%d,%d)", ctx->id,
 			  ctx->last_decoded_picinfo.pic_w,
 			  ctx->last_decoded_picinfo.pic_h, ctx->picinfo.pic_w,
