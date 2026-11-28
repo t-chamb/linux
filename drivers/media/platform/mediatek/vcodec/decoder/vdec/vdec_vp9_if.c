@@ -186,6 +186,7 @@ struct vdec_vp9_vsi {
  * @total_frm_cnt : total frame count, it do not include sub-frames in super
  *	    frame
  * @mem : instance memory information
+ * @sf_bs_copy : the sub-frame of a super frame that is being decoded
  */
 struct vdec_vp9_inst {
 	struct mtk_vcodec_mem mv_buf;
@@ -202,6 +203,7 @@ struct vdec_vp9_inst {
 	struct vdec_vp9_vsi *vsi;
 	unsigned int total_frm_cnt;
 	struct mtk_vcodec_mem mem;
+	struct mtk_vcodec_mem sf_bs_copy;
 };
 
 static bool vp9_is_sf_ref_fb(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -803,6 +805,10 @@ static void vdec_vp9_deinit(void *h_vdec)
 	if (mem->va)
 		mtk_vcodec_mem_free(inst->ctx, mem);
 
+	mem = &inst->sf_bs_copy;
+	if (mem->va)
+		mtk_vcodec_mem_free(inst->ctx, mem);
+
 	vp9_free_all_sf_ref_fb(inst);
 	vp9_free_inst(inst);
 }
@@ -841,12 +847,55 @@ err_deinit_inst:
 	return -EINVAL;
 }
 
+/*
+ * The hardware decodes a sub-frame of a super frame from the start of the
+ * bitstream buffer. The sub-frames after the first are therefore copied to the
+ * start of a buffer of the driver's, not over the start of the OUTPUT buffer,
+ * which may be cached (a DMABUF from a cached heap) and which the hardware
+ * would then read stale, and from which a sub-frame could overlap its copy.
+ */
+static int vp9_copy_sub_frame(struct vdec_vp9_inst *inst,
+			      struct mtk_vcodec_mem *bs, unsigned int idx)
+{
+	struct vdec_vp9_vsi *vsi = inst->vsi;
+	struct mtk_vcodec_mem *mem = &inst->sf_bs_copy;
+	unsigned int off, sz;
+
+	if (idx >= ARRAY_SIZE(vsi->sf_frm_offset))
+		return -EINVAL;
+	off = vsi->sf_frm_offset[idx];
+	sz = vsi->sf_frm_sz[idx];
+	if (off > bs->size || sz > bs->size - off) {
+		mtk_vdec_err(inst->ctx, "sub-frame %u (%u bytes at %u) outside the %zu byte frame",
+			     idx, sz, off, bs->size);
+		return -EINVAL;
+	}
+
+	if (mem->size < bs->size) {
+		if (mem->va)
+			mtk_vcodec_mem_free(inst->ctx, mem);
+		mem->size = ALIGN(bs->size, SZ_64K);
+		if (mtk_vcodec_mem_alloc(inst->ctx, mem)) {
+			mem->size = 0;
+			return -ENOMEM;
+		}
+	}
+	memcpy(mem->va, bs->va + off, sz);
+
+	/* the size stays the one of the whole frame, as for the first sub-frame */
+	vsi->bs.va = mem->va;
+	vsi->bs.dma_addr = mem->dma_addr;
+
+	return 0;
+}
+
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
 	int ret = 0;
 	struct vdec_vp9_inst *inst = (struct vdec_vp9_inst *)h_vdec;
 	struct vdec_vp9_vsi *vsi = inst->vsi;
+	const u8 *hdr;
 	u32 data[3];
 	int i;
 
@@ -865,12 +914,14 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	mtk_vdec_debug(inst->ctx, "Input BS Size = %zu", bs->size);
 
+	/* the firmware gets the first bytes of the buffer the last sub-frame was in */
+	hdr = bs->va;
 	while (1) {
 		struct vdec_fb *cur_fb = NULL;
 
-		data[0] = *((unsigned int *)bs->va);
-		data[1] = *((unsigned int *)(bs->va + 4));
-		data[2] = *((unsigned int *)(bs->va + 8));
+		data[0] = *((unsigned int *)hdr);
+		data[1] = *((unsigned int *)(hdr + 4));
+		data[2] = *((unsigned int *)(hdr + 8));
 
 		vsi->bs = *bs;
 
@@ -892,12 +943,10 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		} else {
 			if ((vsi->sf_frm_cnt > 0) &&
 				(vsi->sf_frm_idx < vsi->sf_frm_cnt)) {
-				unsigned int idx = vsi->sf_frm_idx;
-
-				memcpy((void *)bs->va,
-					(void *)(bs->va +
-					vsi->sf_frm_offset[idx]),
-					vsi->sf_frm_sz[idx]);
+				ret = vp9_copy_sub_frame(inst, bs, vsi->sf_frm_idx);
+				if (ret)
+					goto DECODE_ERROR;
+				hdr = inst->sf_bs_copy.va;
 			}
 		}
 
