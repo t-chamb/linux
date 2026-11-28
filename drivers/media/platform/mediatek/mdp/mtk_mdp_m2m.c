@@ -525,6 +525,13 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 		goto worker_end;
 	}
 
+	/* the job description goes into memory the firmware gave at INIT */
+	if (IS_ERR_OR_NULL(ctx->vpu.vsi)) {
+		dev_err(&mdp->pdev->dev, "[%d] no firmware instance\n",
+			ctx->id);
+		goto worker_end;
+	}
+
 	mtk_mdp_m2m_get_bufs(ctx);
 
 	mtk_mdp_hw_set_input_addr(ctx, &ctx->s_frame.addr);
@@ -1167,7 +1174,8 @@ static int mtk_mdp_m2m_release(struct file *file)
 	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
-	mtk_mdp_vpu_deinit(&ctx->vpu);
+	if (mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT))
+		mtk_mdp_vpu_deinit(&ctx->vpu);
 	mdp->ctx_num--;
 	list_del_init(&ctx->list);
 
