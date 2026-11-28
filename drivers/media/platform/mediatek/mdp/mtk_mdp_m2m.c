@@ -269,6 +269,15 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 		u32 sizeimage = plane_bpl * pix_mp->height * fmt->depth[i] /
 				fmt->row_depth[i];
 
+		/*
+		 * A larger sizeimage is kept. For MT21C it has to be: the
+		 * decoder puts the footer of each plane (the sizes of its
+		 * compressed blocks) at the end of the plane size it was
+		 * given, its CAPTURE sizeimage, which is larger than the tiles
+		 * alone. The firmware is given the plane sizes set here, so
+		 * userspace must pass the decoder's CAPTURE sizeimage on the
+		 * OUTPUT queue for the planes to end where the footers are.
+		 */
 		pix_mp->plane_fmt[i].bytesperline = plane_bpl;
 		if (pix_mp->plane_fmt[i].sizeimage < sizeimage)
 			pix_mp->plane_fmt[i].sizeimage = sizeimage;
