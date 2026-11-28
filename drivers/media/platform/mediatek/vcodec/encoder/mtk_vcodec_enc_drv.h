@@ -116,6 +116,8 @@ struct mtk_enc_params {
  * @encode_work: worker for the encoding
  * @empty_flush_buf: a fake size-0 capture buffer that indicates flush. Used for encoder.
  * @is_flushing: set to true if flushing is in progress.
+ * @has_stopped: set when a drain has completed: the encoder takes, but does
+ *		 not encode, new OUTPUT buffers until it is restarted.
  *
  * @colorspace: enum v4l2_colorspace; supplemental to pixelformat
  * @ycbcr_enc: enum v4l2_ycbcr_encoding, Y'CbCr encoding
@@ -150,6 +152,7 @@ struct mtk_vcodec_enc_ctx {
 	struct work_struct encode_work;
 	struct v4l2_m2m_buffer empty_flush_buf;
 	bool is_flushing;
+	bool has_stopped;
 
 	enum v4l2_colorspace colorspace;
 	enum v4l2_ycbcr_encoding ycbcr_enc;
