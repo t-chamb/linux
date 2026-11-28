@@ -15,10 +15,19 @@
 
 #define NAL_NON_IDR_SLICE			0x01
 #define NAL_IDR_SLICE				0x05
+#define NAL_H264_SEI				0x06
+#define NAL_H264_SPS				0x07
 #define NAL_H264_PPS				0x08
+#define NAL_H264_AUD				0x09
+#define NAL_H264_END_OF_SEQ			0x0a
+#define NAL_H264_END_OF_STREAM			0x0b
+#define NAL_H264_SUBSET_SPS			0x0f
 #define NAL_TYPE(value)				((value) & 0x1F)
 
 #define BUF_PREDICTION_SZ			(32 * 1024)
+
+/* the decoder reads the bitstream from a 16-byte aligned address */
+#define H264_BS_ALIGN				16
 
 #define MB_UNIT_LEN				16
 
@@ -121,6 +130,9 @@ struct vdec_h264_vsi {
  * @mv_buf   : HW working motion vector buffer
  * @vpu      : VPU instance
  * @vsi      : VPU shared information
+ * @bs_copy  : aligned copy of a NAL unit that is not aligned in the bitstream
+ *	       buffer, or of the slices of a picture with other NAL units
+ *	       between them
  */
 struct vdec_h264_inst {
 	unsigned int num_nalu;
@@ -129,6 +141,7 @@ struct vdec_h264_inst {
 	struct mtk_vcodec_mem mv_buf[H264_MAX_FB_NUM];
 	struct vdec_vpu_inst vpu;
 	struct vdec_h264_vsi *vsi;
+	struct mtk_vcodec_mem bs_copy;
 };
 
 static unsigned int get_mv_buf_size(unsigned int width, unsigned int height)
@@ -310,82 +323,144 @@ static void vdec_h264_deinit(void *h_vdec)
 	vpu_dec_deinit(&inst->vpu);
 	free_prediction_buf(inst);
 	free_mv_buf(inst);
+	if (inst->bs_copy.va)
+		mtk_vcodec_mem_free(inst->ctx, &inst->bs_copy);
 
 	kfree(inst);
 }
 
-static int find_start_code(unsigned char *data, unsigned int data_sz)
+/**
+ * struct h264_nal - one NAL unit of an Annex B byte stream
+ * @start : offset of its three byte start code prefix
+ * @end   : offset just past its last byte (trailing zero bytes excluded)
+ * @hdr   : its first byte (forbidden_zero_bit, nal_ref_idc, nal_unit_type)
+ */
+struct h264_nal {
+	size_t start;
+	size_t end;
+	u8 hdr;
+};
+
+/*
+ * Find the next NAL unit at or after *pos in buf and advance *pos past it.
+ * Emulation prevention guarantees that 00 00 00, 00 00 01 and 00 00 02 never
+ * occur inside a NAL unit, and its last byte is never 0, so a NAL unit ends
+ * where the next start code prefix or trailing zero bytes begin.
+ */
+static bool vdec_h264_next_nal(const u8 *buf, size_t size, size_t *pos,
+			       struct h264_nal *nal)
 {
-	if (data_sz > 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
-		return 3;
+	size_t i = *pos;
 
-	if (data_sz > 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 &&
-	    data[3] == 1)
-		return 4;
+	for (; i + 3 < size; i++) {
+		if (!buf[i] && !buf[i + 1] && buf[i + 2] == 1)
+			break;
+	}
+	if (i + 3 >= size) {
+		*pos = size;
+		return false;
+	}
 
-	return -1;
+	nal->start = i;
+	nal->hdr = buf[i + 3];
+	for (i += 4; i + 2 < size; i++) {
+		if (!buf[i] && !buf[i + 1] && buf[i + 2] <= 1)
+			break;
+	}
+	if (i + 2 >= size)
+		i = size;
+	while (i > nal->start + 4 && !buf[i - 1])
+		i--;
+	nal->end = i;
+	*pos = i;
+
+	return true;
 }
 
-static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
-			    struct vdec_fb *fb, bool *res_chg)
+static int vdec_h264_reserve_copy(struct vdec_h264_inst *inst, size_t size)
 {
-	struct vdec_h264_inst *inst = (struct vdec_h264_inst *)h_vdec;
-	struct vdec_vpu_inst *vpu = &inst->vpu;
-	int nal_start_idx = 0;
-	int err = 0;
-	unsigned int nal_start;
-	unsigned int nal_type;
-	unsigned char *buf;
-	unsigned int buf_sz;
-	unsigned int data[2];
-	uint64_t vdec_fb_va = (u64)(uintptr_t)fb;
-	uint64_t y_fb_dma = fb ? (u64)fb->base_y.dma_addr : 0;
-	uint64_t c_fb_dma = fb ? (u64)fb->base_c.dma_addr : 0;
+	struct mtk_vcodec_mem *mem = &inst->bs_copy;
 
-	mtk_vdec_debug(inst->ctx, "+ [%d] FB y_dma=%llx c_dma=%llx va=%p",
-		       ++inst->num_nalu, y_fb_dma, c_fb_dma, fb);
-
-	/* bs NULL means flush decoder */
-	if (bs == NULL)
-		return vpu_dec_reset(vpu);
-
-	buf = (unsigned char *)bs->va;
-	buf_sz = bs->size;
-	nal_start_idx = find_start_code(buf, buf_sz);
-	if (nal_start_idx < 0) {
-		mtk_vdec_err(inst->ctx, "invalid nal start code");
-		err = -EIO;
-		goto err_free_fb_out;
+	if (mem->size >= size)
+		return 0;
+	if (mem->va)
+		mtk_vcodec_mem_free(inst->ctx, mem);
+	mem->size = ALIGN(size, SZ_64K);
+	if (mtk_vcodec_mem_alloc(inst->ctx, mem)) {
+		mem->size = 0;
+		return -ENOMEM;
 	}
 
-	nal_start = buf[nal_start_idx];
-	nal_type = NAL_TYPE(buf[nal_start_idx]);
-	mtk_vdec_debug(inst->ctx, "\n + NALU[%d] type %d +\n", inst->num_nalu,
-		       nal_type);
+	return 0;
+}
+
+/*
+ * Pass one NAL unit, or the slices of one picture, to the firmware: it reads
+ * the bitstream from bs_dma and is told the size and the first byte of the
+ * (first) NAL unit. It parses SPS and PPS itself, the PPS from hdr_buf.
+ *
+ * The decoder behaves as if it started reading the bitstream at bs_dma rounded
+ * down to 16 bytes and decoded from the first start code found there, which
+ * can be the one of an earlier NAL unit. When only zero bytes (the leading
+ * zero of a four byte start code, trailing zero bytes) lie between that
+ * address and the NAL unit, the bitstream is passed from there. Otherwise the
+ * NAL unit is copied to the start of a buffer of its own.
+ */
+static int vdec_h264_decode_nal(struct vdec_h264_inst *inst,
+				struct mtk_vcodec_mem *bs, size_t start,
+				size_t end, u8 hdr, struct vdec_fb *fb,
+				bool *res_chg)
+{
+	struct vdec_vpu_inst *vpu = &inst->vpu;
+	unsigned int nal_type = NAL_TYPE(hdr);
+	unsigned int data[2];
+	size_t lead;
+	int err;
 
 	if (nal_type == NAL_H264_PPS) {
-		buf_sz -= nal_start_idx;
-		if (buf_sz > HDR_PARSING_BUF_SZ) {
-			err = -EILSEQ;
-			goto err_free_fb_out;
-		}
-		memcpy(inst->vsi->hdr_buf, buf + nal_start_idx, buf_sz);
+		/* the PPS without its start code */
+		if (end - start - 3 > HDR_PARSING_BUF_SZ)
+			return -EILSEQ;
+		memcpy(inst->vsi->hdr_buf, bs->va + start + 3, end - start - 3);
 	}
 
-	inst->vsi->dec.bs_dma = (uint64_t)bs->dma_addr;
-	inst->vsi->dec.y_fb_dma = y_fb_dma;
-	inst->vsi->dec.c_fb_dma = c_fb_dma;
-	inst->vsi->dec.vdec_fb_va = vdec_fb_va;
+	lead = (bs->dma_addr + start) & (H264_BS_ALIGN - 1);
+	if (lead && nal_type != NAL_H264_PPS && start >= lead &&
+	    !memchr_inv(bs->va + start - lead, 0, lead)) {
+		start -= lead;
+		lead = 0;
+	}
 
-	data[0] = buf_sz;
-	data[1] = nal_start;
+	data[0] = end - start;
+	data[1] = hdr;
+	if (nal_type == NAL_H264_PPS)
+		data[0] -= 3;
+
+	if (lead) {
+		err = vdec_h264_reserve_copy(inst, end - start);
+		if (err)
+			return err;
+		memcpy(inst->bs_copy.va, bs->va + start, end - start);
+		inst->vsi->dec.bs_dma = (u64)inst->bs_copy.dma_addr;
+	} else {
+		inst->vsi->dec.bs_dma = (u64)bs->dma_addr + start;
+	}
+	inst->vsi->dec.y_fb_dma = fb ? (u64)fb->base_y.dma_addr : 0;
+	inst->vsi->dec.c_fb_dma = fb ? (u64)fb->base_c.dma_addr : 0;
+	inst->vsi->dec.vdec_fb_va = (u64)(uintptr_t)fb;
+
+	inst->num_nalu++;
+	mtk_vdec_debug(inst->ctx, "+ NALU[%d] type %d, %u bytes at %zu%s",
+		       inst->num_nalu, nal_type, data[0], start,
+		       lead ? " (copied)" : "");
+
 	err = vpu_dec_start(vpu, data, 2);
 	if (err) {
 		if (err > 0 && (DEC_ERR_RET(err) == H264_ERR_NOT_VALID)) {
 			mtk_vdec_err(inst->ctx, "- error bitstream - err = %d -", err);
 			err = -EIO;
 		}
-		goto err_free_fb_out;
+		return err;
 	}
 
 	*res_chg = inst->vsi->dec.resolution_changed;
@@ -398,7 +473,7 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		if (inst->vsi->dec.realloc_mv_buf) {
 			err = alloc_mv_buf(inst, &pic);
 			if (err)
-				goto err_free_fb_out;
+				return err;
 		}
 	}
 
@@ -408,12 +483,193 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 						   MTK_INST_IRQ_RECEIVED,
 						   WAIT_INTR_TIMEOUT_MS, 0);
 		if (err)
-			goto err_free_fb_out;
+			return err;
 
 		vpu_dec_end(vpu);
 	}
 
-	mtk_vdec_debug(inst->ctx, "\n - NALU[%d] type=%d -\n", inst->num_nalu, nal_type);
+	return 0;
+}
+
+static bool vdec_h264_is_slice(unsigned int nal_type)
+{
+	return nal_type == NAL_NON_IDR_SLICE || nal_type == NAL_IDR_SLICE;
+}
+
+/*
+ * NAL unit types that begin a new access unit when they follow the slices of
+ * a picture (H.264 7.4.1.2.3). A slice begins one when it is the first slice
+ * of a picture. Prefix NAL units (14) are left out: in SVC streams one comes
+ * before every slice of the base layer.
+ */
+static bool vdec_h264_starts_au(unsigned int nal_type)
+{
+	return (nal_type >= NAL_H264_SEI && nal_type <= NAL_H264_AUD) ||
+	       (nal_type >= NAL_H264_SUBSET_SPS && nal_type <= 18);
+}
+
+/*
+ * Is the slice NAL unit at nal the first slice of a picture? Its
+ * first_mb_in_slice, the first ue(v) of the slice header, is 0 if the first
+ * bit after the NAL unit header is set.
+ */
+static bool vdec_h264_first_slice(const u8 *buf, const struct h264_nal *nal)
+{
+	return nal->end > nal->start + 4 && (buf[nal->start + 4] & 0x80);
+}
+
+/*
+ * Copy the slices of a picture between start and end, without the other NAL
+ * units among them, to bs_copy.
+ */
+static int vdec_h264_gather_slices(struct vdec_h264_inst *inst,
+				   struct mtk_vcodec_mem *bs, size_t start,
+				   size_t end, size_t *size)
+{
+	struct h264_nal nal;
+	size_t pos = start;
+	int err;
+
+	err = vdec_h264_reserve_copy(inst, end - start);
+	if (err)
+		return err;
+
+	*size = 0;
+	while (vdec_h264_next_nal(bs->va, end, &pos, &nal)) {
+		if (!vdec_h264_is_slice(NAL_TYPE(nal.hdr)))
+			continue;
+		memcpy(inst->bs_copy.va + *size, bs->va + nal.start,
+		       nal.end - nal.start);
+		*size += nal.end - nal.start;
+	}
+
+	return 0;
+}
+
+/*
+ * A buffer holds one access unit (V4L2_PIX_FMT_H264): any SPS, PPS, SEI and
+ * other NAL units, then the slices of one picture. The firmware handles one
+ * NAL unit per call, or the slices of one picture together, and is told only
+ * the type of the first one, so the buffer is passed on in those pieces: each
+ * SPS and PPS on its own, then all the slices. NAL units that carry nothing
+ * the decoder needs (SEI, access unit delimiters, end of sequence, filler,
+ * extensions) are skipped, also when they sit between the slices.
+ *
+ * Only the slices write into fb. When fb is NULL (looking for the stream
+ * header) the slices are not decoded. After a resolution change the rest of
+ * the buffer is left alone, as the caller passes it again once the new frame
+ * buffers are there. A second picture in the buffer is dropped.
+ */
+static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+			    struct vdec_fb *fb, bool *res_chg)
+{
+	struct vdec_h264_inst *inst = (struct vdec_h264_inst *)h_vdec;
+	bool have_nal = false, in_pic = false, gaps = false, gap = false;
+	bool fb_given = false, tail = false;
+	struct h264_nal nal, pic = { };
+	size_t pos = 0;
+	int err = 0;
+
+	*res_chg = false;
+
+	/* bs NULL means flush decoder */
+	if (!bs)
+		return vpu_dec_reset(&inst->vpu);
+
+	/* the NAL units up to the end of the slices of the first picture */
+	for (;;) {
+		bool more = vdec_h264_next_nal(bs->va, bs->size, &pos, &nal);
+		unsigned int nal_type = more ? NAL_TYPE(nal.hdr) : 0;
+
+		have_nal |= more;
+		if (in_pic) {
+			if (!more)
+				break;
+			if (vdec_h264_starts_au(nal_type) ||
+			    nal_type == NAL_H264_END_OF_SEQ ||
+			    nal_type == NAL_H264_END_OF_STREAM ||
+			    (vdec_h264_is_slice(nal_type) &&
+			     vdec_h264_first_slice(bs->va, &nal))) {
+				tail = true;
+				break;
+			}
+			if (vdec_h264_is_slice(nal_type)) {
+				gaps |= gap;
+				pic.end = nal.end;
+			} else {
+				gap = true;
+			}
+			continue;
+		}
+
+		if (!more)
+			break;
+
+		if (vdec_h264_is_slice(nal_type)) {
+			if (!fb)
+				break;
+			pic = nal;
+			in_pic = true;
+			continue;
+		}
+
+		if (nal_type != NAL_H264_SPS && nal_type != NAL_H264_PPS)
+			continue;
+
+		err = vdec_h264_decode_nal(inst, bs, nal.start, nal.end,
+					   nal.hdr, NULL, res_chg);
+		if (err)
+			goto err_free_fb_out;
+		if (*res_chg)
+			break;
+	}
+
+	if (in_pic) {
+		fb_given = true;
+		if (gaps) {
+			struct mtk_vcodec_mem copy;
+			size_t size;
+
+			err = vdec_h264_gather_slices(inst, bs, pic.start,
+						      pic.end, &size);
+			if (err)
+				goto err_free_fb_out;
+			copy = inst->bs_copy;
+			err = vdec_h264_decode_nal(inst, &copy, 0, size,
+						   pic.hdr, fb, res_chg);
+		} else {
+			err = vdec_h264_decode_nal(inst, bs, pic.start, pic.end,
+						   pic.hdr, fb, res_chg);
+		}
+		if (err)
+			goto err_free_fb_out;
+	}
+
+	/* anything after the picture that belongs to another access unit */
+	if (tail) {
+		do {
+			unsigned int nal_type = NAL_TYPE(nal.hdr);
+
+			if (vdec_h264_is_slice(nal_type) ||
+			    vdec_h264_starts_au(nal_type)) {
+				dev_warn_ratelimited(&inst->ctx->dev->plat_dev->dev,
+						     "[MTK_VCODEC][%d]: NAL unit type %u after the picture: more than one access unit in a buffer, the rest is dropped\n",
+						     inst->ctx->id, nal_type);
+				break;
+			}
+		} while (vdec_h264_next_nal(bs->va, bs->size, &pos, &nal));
+	}
+
+	if (!have_nal) {
+		mtk_vdec_err(inst->ctx, "no NAL unit in %zu bytes", bs->size);
+		err = -EINVAL;
+		goto err_free_fb_out;
+	}
+
+	/* the firmware has not seen fb, so it has to be handed back here */
+	if (!fb_given)
+		put_fb_to_free(inst, fb);
+
 	return 0;
 
 err_free_fb_out:
