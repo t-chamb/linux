@@ -777,8 +777,12 @@ int vpu_load_firmware(struct platform_device *pdev)
 		goto OUT_LOAD_FW;
 	}
 
-	/* boot up vpu */
+	/*
+	 * boot up vpu: a message sent to a firmware that then hung or was
+	 * reset may still be flagged, and is not for the new one
+	 */
 	vpu_ipi_forget(vpu);
+	vpu_cfg_writel(vpu, 0x0, HOST_TO_VPU);
 	vpu_cfg_writel(vpu, 0x1, VPU_RESET);
 
 	ret = wait_event_interruptible_timeout(run->wq,
