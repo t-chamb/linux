@@ -118,6 +118,8 @@ struct mtk_enc_params {
  * @is_flushing: set to true if flushing is in progress.
  * @has_stopped: set when a drain has completed: the encoder takes, but does
  *		 not encode, new OUTPUT buffers until it is restarted.
+ * @bs_vb: the CAPTURE buffer the bitstream is written into, while
+ *	   venc_if_encode() runs; see mtk_venc_bs_begin_cpu_access()
  *
  * @colorspace: enum v4l2_colorspace; supplemental to pixelformat
  * @ycbcr_enc: enum v4l2_ycbcr_encoding, Y'CbCr encoding
@@ -153,6 +155,7 @@ struct mtk_vcodec_enc_ctx {
 	struct v4l2_m2m_buffer empty_flush_buf;
 	bool is_flushing;
 	bool has_stopped;
+	struct vb2_buffer *bs_vb;
 
 	enum v4l2_colorspace colorspace;
 	enum v4l2_ycbcr_encoding ycbcr_enc;

@@ -1078,9 +1078,11 @@ static int mtk_venc_encode_header(void *priv)
 			  ctx->id, dst_buf->vb2_buf.index, bs_buf.va,
 			  (u64)bs_buf.dma_addr, bs_buf.size);
 
+	ctx->bs_vb = &dst_buf->vb2_buf;
 	ret = venc_if_encode(ctx,
 			VENC_START_OPT_ENCODE_SEQUENCE_HEADER,
 			NULL, &bs_buf, &enc_result);
+	ctx->bs_vb = NULL;
 
 	if (ret) {
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
@@ -1242,8 +1244,10 @@ static void mtk_venc_worker(struct work_struct *work)
 			  (u64)frm_buf.fb_addr[1].dma_addr, frm_buf.fb_addr[1].size,
 			  (u64)frm_buf.fb_addr[2].dma_addr, frm_buf.fb_addr[2].size);
 
+	ctx->bs_vb = &dst_buf->vb2_buf;
 	ret = venc_if_encode(ctx, VENC_START_OPT_ENCODE_FRAME,
 			     &frm_buf, &bs_buf, &enc_result);
+	ctx->bs_vb = NULL;
 
 	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
 	dst_buf->timecode = src_buf->timecode;
@@ -1473,6 +1477,11 @@ int mtk_vcodec_enc_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock		= &ctx->q_mutex;
 	dst_vq->dev		= &ctx->dev->plat_dev->dev;
+	/*
+	 * The CPU writes to the bitstream too (mtk_venc_bs_begin_cpu_access()):
+	 * syncing a DMA_FROM_DEVICE buffer for the device may discard that.
+	 */
+	dst_vq->bidirectional	= 1;
 
 	return vb2_queue_init(dst_vq);
 }
@@ -1491,6 +1500,68 @@ int mtk_venc_lock(struct mtk_vcodec_enc_ctx *ctx)
 
 	mutex_lock(&dev->enc_mutex);
 	return 0;
+}
+
+/**
+ * mtk_venc_bs_begin_cpu_access - begin CPU access to the bitstream buffer
+ * @ctx: the context, in venc_if_encode()
+ *
+ * The encoders finish some bitstreams with the CPU, through the kernel mapping
+ * of the CAPTURE buffer: the VP8 encoder moves the frame the hardware wrote
+ * behind the frame tag and header, the H.264 encoder appends the PPS to the SPS
+ * the hardware wrote and writes filler data and skipped frames. An imported
+ * DMABUF of an exporter that caches it, or a USERPTR buffer, is not coherent:
+ * the CPU only sees what the hardware wrote after its caches were invalidated,
+ * and what the CPU wrote only reaches the memory once they are cleaned. vb2
+ * does neither for a DMABUF, and for a USERPTR buffer only at QBUF and DQBUF.
+ *
+ * To be called after the hardware wrote to the buffer and before the CPU reads
+ * or writes it, and followed by mtk_venc_bs_end_cpu_access() once the CPU is
+ * done. The whole buffer is synced for reading and writing: a CPU write that
+ * does not cover whole cache lines also reads the rest of them. Coherent
+ * buffers (MMAP) need nothing and are not touched.
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int mtk_venc_bs_begin_cpu_access(struct mtk_vcodec_enc_ctx *ctx)
+{
+	int ret;
+
+	if (WARN_ON(!ctx->bs_vb))
+		return -EINVAL;
+
+	ret = vb2_dma_contig_plane_begin_cpu_access(ctx->bs_vb, 0,
+						    DMA_BIDIRECTIONAL);
+	if (ret)
+		mtk_v4l2_venc_err(ctx, "[%d] CPU access to bitstream buffer %d: %d",
+				  ctx->id, ctx->bs_vb->index, ret);
+
+	return ret;
+}
+
+/**
+ * mtk_venc_bs_end_cpu_access - end CPU access to the bitstream buffer
+ * @ctx: the context, in venc_if_encode()
+ *
+ * Makes what the CPU wrote to the bitstream buffer visible to the hardware and
+ * to userspace. Ends the access begun by mtk_venc_bs_begin_cpu_access().
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int mtk_venc_bs_end_cpu_access(struct mtk_vcodec_enc_ctx *ctx)
+{
+	int ret;
+
+	if (WARN_ON(!ctx->bs_vb))
+		return -EINVAL;
+
+	ret = vb2_dma_contig_plane_end_cpu_access(ctx->bs_vb, 0,
+						  DMA_BIDIRECTIONAL);
+	if (ret)
+		mtk_v4l2_venc_err(ctx, "[%d] ending CPU access to bitstream buffer %d: %d",
+				  ctx->id, ctx->bs_vb->index, ret);
+
+	return ret;
 }
 
 void mtk_vcodec_enc_release(struct mtk_vcodec_enc_ctx *ctx)
