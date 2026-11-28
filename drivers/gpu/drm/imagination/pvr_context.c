@@ -433,6 +433,34 @@ pvr_context_destroy(struct pvr_file *pvr_file, u32 handle)
 	return 0;
 }
 
+/*
+ * Time a closing file's contexts get, together, for the jobs the FW already has
+ * to finish before their mappings are removed.
+ */
+#define PVR_CONTEXT_CLOSE_WAIT_MS 1000
+
+/**
+ * pvr_context_wait_idle() - Wait for the jobs a context's queues handed to the FW.
+ * @ctx: Context to wait on.
+ * @timeout: Time to wait at most, in jiffies.
+ *
+ * Return: the time left of @timeout.
+ */
+static long pvr_context_wait_idle(struct pvr_context *ctx, long timeout)
+{
+	switch (ctx->type) {
+	case DRM_PVR_CTX_TYPE_RENDER:
+		timeout = pvr_queue_wait_idle(ctx->queues.geometry, timeout);
+		return pvr_queue_wait_idle(ctx->queues.fragment, timeout);
+	case DRM_PVR_CTX_TYPE_COMPUTE:
+		return pvr_queue_wait_idle(ctx->queues.compute, timeout);
+	case DRM_PVR_CTX_TYPE_TRANSFER_FRAG:
+		return pvr_queue_wait_idle(ctx->queues.transfer, timeout);
+	}
+
+	return timeout;
+}
+
 /**
  * pvr_destroy_contexts_for_file: Destroy any contexts associated with the given file
  * @pvr_file: Pointer to pvr_file structure.
@@ -443,29 +471,41 @@ pvr_context_destroy(struct pvr_file *pvr_file, u32 handle)
 void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 {
 	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
-	struct pvr_context *ctx;
+	long timeout = msecs_to_jiffies(PVR_CONTEXT_CLOSE_WAIT_MS);
+	struct pvr_context *ctx, *tmp;
+	LIST_HEAD(referenced);
 	unsigned long handle;
 
 	xa_for_each(&pvr_file->ctx_handles, handle, ctx)
 		pvr_context_destroy(pvr_file, handle);
 
+	/* The contexts still referenced by jobs in flight, with a reference of ours. */
 	spin_lock(&pvr_dev->ctx_list_lock);
-	ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
-
-	while (!list_entry_is_head(ctx, &pvr_file->contexts, file_link)) {
+	while (!list_empty(&pvr_file->contexts)) {
+		ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
 		list_del_init(&ctx->file_link);
 
-		if (pvr_context_get_if_referenced(ctx)) {
-			spin_unlock(&pvr_dev->ctx_list_lock);
-
-			pvr_vm_unmap_all(ctx->vm_ctx);
-
-			pvr_context_put(ctx);
-			spin_lock(&pvr_dev->ctx_list_lock);
-		}
-		ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
+		if (pvr_context_get_if_referenced(ctx))
+			list_add_tail(&ctx->file_link, &referenced);
 	}
 	spin_unlock(&pvr_dev->ctx_list_lock);
+
+	/*
+	 * Jobs the FW already has keep running after the queues are killed:
+	 * removing their mappings under them makes the GPU fault and reset,
+	 * innocent contexts of other processes included. Give them time to
+	 * finish first, all of them: a file's contexts usually share one VM
+	 * context, so unmapping it for one context pulls the pages from under
+	 * the jobs of the others.
+	 */
+	list_for_each_entry(ctx, &referenced, file_link)
+		timeout = pvr_context_wait_idle(ctx, timeout);
+
+	list_for_each_entry_safe(ctx, tmp, &referenced, file_link) {
+		list_del_init(&ctx->file_link);
+		pvr_vm_unmap_all(ctx->vm_ctx);
+		pvr_context_put(ctx);
+	}
 }
 
 /**
