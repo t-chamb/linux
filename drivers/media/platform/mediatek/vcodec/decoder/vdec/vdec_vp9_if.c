@@ -913,6 +913,14 @@ static bool vp9_is_key_frame(const struct mtk_vcodec_mem *bs)
 	return !(p[0] & BIT(6 - bit));
 }
 
+/* The profile of a frame: profile_low_bit and profile_high_bit after the frame marker. */
+static unsigned int vp9_frame_profile(const struct mtk_vcodec_mem *bs)
+{
+	const u8 *p = bs->va;
+
+	return ((p[0] >> 5) & 1) | ((p[0] >> 3) & 2);
+}
+
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
@@ -994,7 +1002,21 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 		ret = vpu_dec_start(&inst->vpu, data, 3);
 		if (ret) {
-			mtk_vdec_err(inst->ctx, "vpu_dec_start failed");
+			mtk_vdec_err(inst->ctx, "vpu_dec_start failed: %d", ret);
+			/*
+			 * Looking for the stream header (no frame buffer yet),
+			 * the firmware answered that it cannot parse a profile 0
+			 * key frame: the frame is corrupt. It is no stream header,
+			 * so wait for the next key frame instead of failing the
+			 * context, as a software decoder would. A profile the
+			 * firmware does not decode stays an error.
+			 */
+			if (!fb && inst->vpu.signaled && !vp9_frame_profile(bs)) {
+				mtk_vdec_err(inst->ctx,
+					     "key frame refused, waiting for the next one");
+				inst->need_key = true;
+				return 0;
+			}
 			goto DECODE_ERROR;
 		}
 
