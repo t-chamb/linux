@@ -127,15 +127,18 @@ struct vpu_wdt_handler {
 	void *priv;
 };
 
+/* any number of clients per reset id: both MT8173 encoders use VPU_RST_ENC */
+#define VPU_WDT_MAX_HANDLERS	8
+
 /**
  * struct vpu_wdt - VPU watchdog workqueue
  *
- * @handler:	VPU watchdog reset handler
+ * @handler:	VPU watchdog reset handlers, under vpu_mutex
  * @ws:		workstruct for VPU watchdog
  * @wq:		workqueue for VPU watchdog
  */
 struct vpu_wdt {
-	struct vpu_wdt_handler handler[VPU_RST_MAX];
+	struct vpu_wdt_handler handler[VPU_WDT_MAX_HANDLERS];
 	struct work_struct ws;
 	struct workqueue_struct *wq;
 };
@@ -498,12 +501,15 @@ static void vpu_wdt_reset_func(struct work_struct *ws)
 	vpu_clock_disable(vpu);
 	vpu_ipi_forget(vpu);
 
-	for (index = 0; index < VPU_RST_MAX; index++) {
+	/* under the mutex, so that a handler being unregistered is not running */
+	mutex_lock(&vpu->vpu_mutex);
+	for (index = 0; index < VPU_WDT_MAX_HANDLERS; index++) {
 		if (handler[index].reset_func) {
 			handler[index].reset_func(handler[index].priv);
 			dev_dbg(vpu->dev, "wdt handler func %d\n", index);
 		}
 	}
+	mutex_unlock(&vpu->vpu_mutex);
 }
 
 int vpu_wdt_reg_handler(struct platform_device *pdev,
@@ -512,6 +518,7 @@ int vpu_wdt_reg_handler(struct platform_device *pdev,
 {
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 	struct vpu_wdt_handler *handler;
+	int i, ret = 0;
 
 	if (!vpu) {
 		dev_err(&pdev->dev, "vpu device in not ready\n");
@@ -520,19 +527,48 @@ int vpu_wdt_reg_handler(struct platform_device *pdev,
 
 	handler = vpu->wdt.handler;
 
-	if (id < VPU_RST_MAX && wdt_reset) {
-		dev_dbg(vpu->dev, "wdt register id %d\n", id);
-		mutex_lock(&vpu->vpu_mutex);
-		handler[id].reset_func = wdt_reset;
-		handler[id].priv = priv;
-		mutex_unlock(&vpu->vpu_mutex);
-		return 0;
+	if (id >= VPU_RST_MAX || !wdt_reset) {
+		dev_err(vpu->dev, "register vpu wdt handler failed\n");
+		return -EINVAL;
 	}
 
-	dev_err(vpu->dev, "register vpu wdt handler failed\n");
-	return -EINVAL;
+	dev_dbg(vpu->dev, "wdt register id %d\n", id);
+	mutex_lock(&vpu->vpu_mutex);
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (handler[i].reset_func == wdt_reset && handler[i].priv == priv)
+			goto out;
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (!handler[i].reset_func) {
+			handler[i].reset_func = wdt_reset;
+			handler[i].priv = priv;
+			goto out;
+		}
+	ret = -ENOSPC;
+	dev_err(vpu->dev, "no room for another wdt handler\n");
+out:
+	mutex_unlock(&vpu->vpu_mutex);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(vpu_wdt_reg_handler);
+
+void vpu_wdt_unreg_handler(struct platform_device *pdev, void *priv)
+{
+	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
+	int i;
+
+	if (!vpu)
+		return;
+
+	mutex_lock(&vpu->vpu_mutex);
+	for (i = 0; i < VPU_WDT_MAX_HANDLERS; i++)
+		if (vpu->wdt.handler[i].reset_func &&
+		    vpu->wdt.handler[i].priv == priv) {
+			vpu->wdt.handler[i].reset_func = NULL;
+			vpu->wdt.handler[i].priv = NULL;
+		}
+	mutex_unlock(&vpu->vpu_mutex);
+}
+EXPORT_SYMBOL_GPL(vpu_wdt_unreg_handler);
 
 unsigned int vpu_get_vdec_hw_capa(struct platform_device *pdev)
 {

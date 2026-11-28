@@ -40,6 +40,7 @@ static int mtk_vcodec_vpu_ipi_send(struct mtk_vcodec_fw *fw, int id, void *buf,
 
 static void mtk_vcodec_vpu_release(struct mtk_vcodec_fw *fw)
 {
+	vpu_wdt_unreg_handler(fw->pdev, fw->wdt_priv);
 	put_device(&fw->pdev->dev);
 }
 
@@ -125,6 +126,7 @@ struct mtk_vcodec_fw *mtk_vcodec_fw_vpu_init(void *priv, enum mtk_vcodec_fw_use 
 
 	fw = devm_kzalloc_obj(&plat_dev->dev, *fw);
 	if (!fw) {
+		vpu_wdt_unreg_handler(fw_pdev, priv);
 		put_device(&fw_pdev->dev);
 		return ERR_PTR(-ENOMEM);
 	}
@@ -132,6 +134,7 @@ struct mtk_vcodec_fw *mtk_vcodec_fw_vpu_init(void *priv, enum mtk_vcodec_fw_use 
 	fw->ops = &mtk_vcodec_vpu_msg;
 	fw->pdev = fw_pdev;
 	fw->fw_use = fw_use;
+	fw->wdt_priv = priv;
 
 	return fw;
 }
