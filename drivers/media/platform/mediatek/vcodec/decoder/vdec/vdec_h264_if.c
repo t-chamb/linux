@@ -33,6 +33,13 @@
 
 /* the decoder reads the bitstream from a 16-byte aligned address */
 #define H264_BS_ALIGN				16
+/*
+ * Room after a bitstream copied into a buffer of the driver's: the bitstream
+ * reader (VLD) reads past the end of the NAL unit it is given. A slice copied
+ * with 48 bytes left in its 64 KiB-rounded buffer made it fault on the first
+ * byte of the next page (larb1 port 3, VLD) when that page was not mapped.
+ */
+#define H264_BS_TAIL				SZ_4K
 
 #define MB_UNIT_LEN				16
 
@@ -392,11 +399,11 @@ static int vdec_h264_reserve_copy(struct vdec_h264_inst *inst, size_t size)
 {
 	struct mtk_vcodec_mem *mem = &inst->bs_copy;
 
-	if (mem->size >= size)
+	if (mem->size >= size + H264_BS_TAIL)
 		return 0;
 	if (mem->va)
 		mtk_vcodec_mem_free(inst->ctx, mem);
-	mem->size = ALIGN(size, SZ_64K);
+	mem->size = ALIGN(size + H264_BS_TAIL, SZ_64K);
 	if (mtk_vcodec_mem_alloc(inst->ctx, mem)) {
 		mem->size = 0;
 		return -ENOMEM;

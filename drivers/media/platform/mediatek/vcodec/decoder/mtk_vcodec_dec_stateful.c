@@ -195,11 +195,15 @@ static void mtk_vdec_queue_res_chg_event(struct mtk_vcodec_dec_ctx *ctx)
 	v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
 }
 
+/* room after a copied bitstream for the decoder's read-ahead (VLD) */
+#define MTK_VDEC_BS_TAIL	SZ_4K
+
 /*
  * The bitstream in an OUTPUT buffer, which starts data_offset bytes into the
  * plane. The decoders take a bitstream at a 64-byte aligned address only (see
  * vdec_if_decode()), so one that data_offset moves off that alignment is
- * copied to the start of a buffer of the driver's.
+ * copied to the start of a buffer of the driver's, with room after it for the
+ * read-ahead of the bitstream reader.
  */
 static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 			   struct vb2_v4l2_buffer *src_buf,
@@ -219,10 +223,10 @@ static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 	if (IS_ALIGNED(bs->dma_addr, 64))
 		return 0;
 
-	if (copy->size < bs->size) {
+	if (copy->size < bs->size + MTK_VDEC_BS_TAIL) {
 		if (copy->va)
 			mtk_vcodec_mem_free(ctx, copy);
-		copy->size = ALIGN(bs->size, SZ_64K);
+		copy->size = ALIGN(bs->size + MTK_VDEC_BS_TAIL, SZ_64K);
 		if (mtk_vcodec_mem_alloc(ctx, copy)) {
 			copy->size = 0;
 			return -ENOMEM;
