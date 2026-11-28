@@ -1069,6 +1069,13 @@ static int m2mops_vdec_job_ready(void *m2m_priv)
 	    v4l2_m2m_next_src_buf(ctx->m2m_ctx) == &ctx->empty_flush_buf.vb)
 		return 1;
 
+	/*
+	 * Not before the client has set up CAPTURE for a new format: the
+	 * buffers queued until then can be too small for it.
+	 */
+	if (ctx->res_chg_pending)
+		return 0;
+
 	if ((ctx->last_decoded_picinfo.pic_w != ctx->picinfo.pic_w) ||
 	    (ctx->last_decoded_picinfo.pic_h != ctx->picinfo.pic_h))
 		return 0;
