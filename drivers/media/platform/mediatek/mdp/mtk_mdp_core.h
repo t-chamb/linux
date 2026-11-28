@@ -147,6 +147,10 @@ struct mtk_mdp_variant {
  * @id_counter:	An integer id given to the next opened context
  * @wdt_wq:	work queue for VPU watchdog
  * @wdt_work:	worker for VPU watchdog
+ * @ipi_vpu:	instance of the message in flight to the VPU, under vpulock
+ * @ipi_ack:	the reply that message expects
+ * @ipi_bad_reply: the VPU answered that message with a reply for another
+ *		message, under vpulock
  */
 struct mtk_mdp_dev {
 	struct mutex			lock;
@@ -165,6 +169,9 @@ struct mtk_mdp_dev {
 	unsigned long			id_counter;
 	struct workqueue_struct		*wdt_wq;
 	struct work_struct		wdt_work;
+	struct mtk_mdp_vpu		*ipi_vpu;
+	u32				ipi_ack;
+	bool				ipi_bad_reply;
 };
 
 /**
