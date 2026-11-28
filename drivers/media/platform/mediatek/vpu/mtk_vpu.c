@@ -29,6 +29,8 @@
 
 #define INIT_TIMEOUT_MS		2000U
 #define IPI_TIMEOUT_MS		2000U
+/* how long a timed-out message may still keep the firmware busy */
+#define IPI_DRAIN_MS		6000U
 #define VPU_IDLE_TIMEOUT_MS	1000U
 #define VPU_FW_VER_LEN		16
 
@@ -364,6 +366,30 @@ static void vpu_ipi_forget(struct mtk_vpu *vpu)
 	wake_up(&vpu->ack_wq);
 }
 
+/* Stop the firmware, as the watchdog does, and tell the clients. */
+static void vpu_reset(struct mtk_vpu *vpu)
+{
+	queue_work(vpu->wdt.wq, &vpu->wdt.ws);
+	flush_work(&vpu->wdt.ws);
+}
+
+/*
+ * The firmware may still be working on a message whose reply timed out, with
+ * hardware and buffers that the sender releases once vpu_ipi_send() returns.
+ * Keep the VPU clocked until the late reply has come. If it does not come,
+ * reset the VPU, which ends whatever the firmware was doing.
+ */
+static void vpu_ipi_drain(struct mtk_vpu *vpu, enum ipi_id id)
+{
+	if (wait_event_timeout(vpu->ack_wq,
+			       vpu_ipi_get_state(vpu, id) != VPU_IPI_OWED,
+			       msecs_to_jiffies(IPI_DRAIN_MS)))
+		return;
+
+	dev_err(vpu->dev, "vpu ipi %d: no late reply, resetting the VPU\n", id);
+	vpu_reset(vpu);
+}
+
 int vpu_ipi_send(struct platform_device *pdev,
 		 enum ipi_id id, void *buf,
 		 unsigned int len)
@@ -371,6 +397,7 @@ int vpu_ipi_send(struct platform_device *pdev,
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 	struct share_obj __iomem *send_obj = vpu->send_buf;
 	unsigned long timeout, flags;
+	bool owed = false;
 	int ret = 0;
 
 	if (id <= IPI_VPU_INIT || id >= IPI_VPU_MAX ||
@@ -391,12 +418,13 @@ int vpu_ipi_send(struct platform_device *pdev,
 	}
 
 	/*
-	 * The reply to an earlier message that timed out may still come. Wait
-	 * for it, so that it cannot be taken for the reply to this message.
+	 * The reply to an earlier message that timed out may still come, while
+	 * its sender drains it. Wait for it, so that it cannot be taken for the
+	 * reply to this message.
 	 */
 	if (!wait_event_timeout(vpu->ack_wq,
 				vpu_ipi_get_state(vpu, id) != VPU_IPI_OWED,
-				msecs_to_jiffies(IPI_TIMEOUT_MS))) {
+				msecs_to_jiffies(IPI_TIMEOUT_MS + IPI_DRAIN_MS))) {
 		dev_err(vpu->dev,
 			"vpu ipi %d: an earlier message is still unanswered\n",
 			id);
@@ -454,6 +482,7 @@ int vpu_ipi_send(struct platform_device *pdev,
 		break;
 	case VPU_IPI_WAITING:
 		vpu->ipi_state[id] = VPU_IPI_OWED;
+		owed = true;
 		ret = -EIO;
 		break;
 	default:
@@ -466,6 +495,8 @@ int vpu_ipi_send(struct platform_device *pdev,
 	if (ret) {
 		dev_err(vpu->dev, "vpu ipi %d ack time out !\n", id);
 		vpu_dump_status(vpu);
+		if (owed)
+			vpu_ipi_drain(vpu, id);
 		goto clock_disable;
 	}
 	vpu_clock_disable(vpu);
