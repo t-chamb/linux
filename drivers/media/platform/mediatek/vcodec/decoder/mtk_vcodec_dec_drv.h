@@ -175,6 +175,8 @@ struct mtk_vcodec_dec_request {
  *		 the stateful decoder.
  * @res_chg_pending: a resolution change has been signalled and CAPTURE not set
  *		     up again yet. Used for the stateful decoder.
+ * @bs_copy: copy of a bitstream that data_offset moves off the alignment the
+ *	     decoders need. Used for the stateful decoder.
  *
  * @current_codec: current set input codec, in V4L2 pixel format
  * @capture_fourcc: capture queue type in V4L2 pixel format
@@ -225,6 +227,7 @@ struct mtk_vcodec_dec_ctx {
 	bool is_flushing;
 	bool has_stopped;
 	bool res_chg_pending;
+	struct mtk_vcodec_mem bs_copy;
 
 	u32 current_codec;
 	u32 capture_fourcc;
