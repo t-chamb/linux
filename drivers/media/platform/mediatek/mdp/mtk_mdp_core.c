@@ -77,10 +77,19 @@ static void mtk_mdp_wdt_worker(struct work_struct *work)
 
 	mtk_mdp_err("Watchdog timeout");
 
+	/*
+	 * The reset stopped the firmware and its instances with it: no more
+	 * jobs for these contexts, and no DEINIT for an instance that is gone.
+	 */
+	mutex_lock(&mdp->lock);
 	list_for_each_entry(ctx, &mdp->ctx_list, list) {
 		mtk_mdp_dbg(0, "[%d] Change as state error", ctx->id);
-		mtk_mdp_ctx_state_lock_set(ctx, MTK_MDP_CTX_ERROR);
+		mutex_lock(&ctx->slock);
+		ctx->state |= MTK_MDP_CTX_ERROR;
+		ctx->state &= ~MTK_MDP_VPU_INIT;
+		mutex_unlock(&ctx->slock);
 	}
+	mutex_unlock(&mdp->lock);
 }
 
 static void mtk_mdp_reset_handler(void *priv)
