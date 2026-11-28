@@ -874,10 +874,14 @@ static int vp9_copy_sub_frame(struct vdec_vp9_inst *inst,
 		return -EINVAL;
 	}
 
-	if (mem->size < bs->size) {
+	/*
+	 * The firmware is given the size of the whole frame from the start of
+	 * the copy, and the bitstream reader reads ahead past that.
+	 */
+	if (mem->size < bs->size + MTK_VDEC_BS_TAIL) {
 		if (mem->va)
 			mtk_vcodec_mem_free(inst->ctx, mem);
-		mem->size = ALIGN(bs->size, SZ_64K);
+		mem->size = ALIGN(bs->size + MTK_VDEC_BS_TAIL, SZ_64K);
 		if (mtk_vcodec_mem_alloc(inst->ctx, mem)) {
 			mem->size = 0;
 			return -ENOMEM;
