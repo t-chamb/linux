@@ -296,6 +296,7 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
 	int tmp_w, tmp_h;
 	unsigned int max_width, max_height, bpl;
+	unsigned int min_width = MTK_VENC_MIN_W, min_height = MTK_VENC_MIN_H;
 
 	pix_fmt_mp->field = V4L2_FIELD_NONE;
 
@@ -308,17 +309,22 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	}
 
 	/*
-	 * The H.264 encoder also takes frames in portrait orientation, up to
-	 * the landscape maximum turned by 90 degrees: MediaTek's own Android
-	 * software for MT8173 advertised it as able to swap width and height.
-	 * Clients that rotate frames before encoding them rely on that.
+	 * The MT8173 H.264 encoder also takes frames in portrait orientation,
+	 * the landscape limits turned by 90 degrees: MediaTek's own Android
+	 * software for it advertised the encoder as able to swap width and
+	 * height. Clients that rotate frames before encoding them rely on
+	 * that. Only known for its firmware without 4K support.
 	 */
-	if (ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 &&
-	    pix_fmt_mp->height > pix_fmt_mp->width)
+	if (ctx->dev->venc_pdata->h264_portrait &&
+	    !(ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE) &&
+	    ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 &&
+	    pix_fmt_mp->height > pix_fmt_mp->width) {
 		swap(max_width, max_height);
+		swap(min_width, min_height);
+	}
 
-	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
-	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
+	pix_fmt_mp->height = clamp(pix_fmt_mp->height, min_height, max_height);
+	pix_fmt_mp->width = clamp(pix_fmt_mp->width, min_width, max_width);
 
 	/* find next closer width align 16, height align 32, size align
 	 * 64 rectangle
@@ -326,10 +332,10 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	tmp_w = pix_fmt_mp->width;
 	tmp_h = pix_fmt_mp->height;
 	v4l_bound_align_image(&pix_fmt_mp->width,
-			      MTK_VENC_MIN_W,
+			      min_width,
 			      max_width, 4,
 			      &pix_fmt_mp->height,
-			      MTK_VENC_MIN_H,
+			      min_height,
 			      max_height, 5, 6);
 
 	if (pix_fmt_mp->width < tmp_w && (pix_fmt_mp->width + 16) <= max_width)
