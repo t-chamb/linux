@@ -877,7 +877,7 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	/* Once state turn into MTK_STATE_ABORT, we need stop_streaming
 	  * to clear it
 	  */
-	if ((ctx->state == MTK_STATE_ABORT) || (ctx->state == MTK_STATE_FREE)) {
+	if (ctx->state == MTK_STATE_ABORT) {
 		ret = -EIO;
 		goto err_start_stream;
 	}
@@ -889,6 +889,24 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	} else {
 		if (!vb2_start_streaming_called(&ctx->m2m_ctx->out_q_ctx.q))
 			return 0;
+	}
+
+	/*
+	 * The encoder instance is created when the coded format is set, and
+	 * released when both queues stop streaming. Create it here if the
+	 * client streams with the default coded format, or again after it
+	 * has stopped both queues.
+	 */
+	if (ctx->state == MTK_STATE_FREE) {
+		u32 fourcc = ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
+
+		ret = venc_if_init(ctx, fourcc);
+		if (ret) {
+			mtk_v4l2_venc_err(ctx, "venc_if_init failed=%d, codec type=%x",
+					  ret, fourcc);
+			goto err_start_stream;
+		}
+		ctx->state = MTK_STATE_INIT;
 	}
 
 	mtk_venc_set_param(ctx, &param);
