@@ -89,6 +89,7 @@ static int stateful_decoder_cmd(struct file *file, void *priv, struct v4l2_decod
 {
 	struct mtk_vcodec_dec_ctx *ctx = file_to_dec_ctx(file);
 	struct vb2_queue *src_vq, *dst_vq;
+	bool schedule = false;
 	int ret;
 
 	ret = stateful_try_decoder_cmd(file, priv, cmd);
@@ -98,31 +99,58 @@ static int stateful_decoder_cmd(struct file *file, void *priv, struct v4l2_decod
 	mtk_v4l2_vdec_dbg(1, ctx, "decoder cmd=%u", cmd->cmd);
 	dst_vq = v4l2_m2m_get_vq(ctx->m2m_ctx,
 				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+
+	/* the worker ends a drain under ctx->lock: is_flushing and has_stopped */
+	mutex_lock(&ctx->lock);
+
+	/* START or STOP cannot be given while a drain is in progress */
+	if (ctx->is_flushing) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	switch (cmd->cmd) {
 	case V4L2_DEC_CMD_STOP:
 		src_vq = v4l2_m2m_get_vq(ctx->m2m_ctx,
 				V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 		if (!vb2_is_streaming(src_vq)) {
 			mtk_v4l2_vdec_dbg(1, ctx, "Output stream is off. No need to flush.");
-			return 0;
+			break;
 		}
 		if (!vb2_is_streaming(dst_vq)) {
 			mtk_v4l2_vdec_dbg(1, ctx, "Capture stream is off. No need to flush.");
-			return 0;
+			break;
 		}
+		if (ctx->has_stopped)
+			break;
+		WRITE_ONCE(ctx->is_flushing, true);
 		v4l2_m2m_buf_queue(ctx->m2m_ctx, &ctx->empty_flush_buf.vb);
-		v4l2_m2m_try_schedule(ctx->m2m_ctx);
+		schedule = true;
 		break;
 
 	case V4L2_DEC_CMD_START:
 		vb2_clear_last_buffer_dequeued(dst_vq);
+		if (ctx->has_stopped) {
+			WRITE_ONCE(ctx->has_stopped, false);
+			schedule = true;
+		}
 		break;
 
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
 	}
 
-	return 0;
+out_unlock:
+	mutex_unlock(&ctx->lock);
+
+	if (schedule) {
+		/* OUTPUT buffers queued while stopped, before the stream header */
+		if (cmd->cmd == V4L2_DEC_CMD_START)
+			mtk_vdec_stateful_find_header(ctx);
+		v4l2_m2m_try_schedule(ctx->m2m_ctx);
+	}
+
+	return ret;
 }
 
 static int stateless_try_decoder_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *cmd)
@@ -915,6 +943,10 @@ int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_vcodec_dec_ctx *ctx = vb2_get_drv_priv(q);
 
+	/* CAPTURE is set up for the current format */
+	if (!V4L2_TYPE_IS_OUTPUT(q->type))
+		ctx->res_chg_pending = false;
+
 	if (ctx->state == MTK_STATE_FLUSH)
 		ctx->state = MTK_STATE_HEADER;
 
@@ -929,6 +961,36 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 
 	mtk_v4l2_vdec_dbg(3, ctx, "[%d] (%d) state=(%x) ctx->decoded_frame_cnt=%d",
 			  ctx->id, q->type, ctx->state, ctx->decoded_frame_cnt);
+
+	/*
+	 * STREAMOFF restarts a decoder stopped by a drain. It also ends a drain
+	 * in progress, except for a STREAMOFF of CAPTURE that acknowledges a
+	 * resolution change: the drain then goes on once CAPTURE streams
+	 * again, as the drain sequence of the stateful decoder interface asks.
+	 * For OUTPUT, the flush buffer goes with the other OUTPUT buffers below.
+	 */
+	if (!ctx->dev->vdec_pdata->uses_stateless_api) {
+		if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+			if (ctx->has_stopped)
+				vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
+			WRITE_ONCE(ctx->is_flushing, false);
+		} else {
+			if (ctx->is_flushing && !ctx->res_chg_pending) {
+				struct v4l2_m2m_buffer *b, *n;
+
+				v4l2_m2m_for_each_src_buf_safe(ctx->m2m_ctx, b, n) {
+					if (b == &ctx->empty_flush_buf) {
+						v4l2_m2m_src_buf_remove_by_buf(ctx->m2m_ctx,
+									       &b->vb);
+						break;
+					}
+				}
+				WRITE_ONCE(ctx->is_flushing, false);
+			}
+			ctx->res_chg_pending = false;
+		}
+		WRITE_ONCE(ctx->has_stopped, false);
+	}
 
 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		while ((src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx))) {
@@ -995,6 +1057,15 @@ static int m2mops_vdec_job_ready(void *m2m_priv)
 
 	if (ctx->state == MTK_STATE_ABORT)
 		return 0;
+
+	/* stopped after a drain, until restarted */
+	if (READ_ONCE(ctx->has_stopped))
+		return 0;
+
+	/* a drain before the stream header was found: there is nothing to decode */
+	if (ctx->state == MTK_STATE_INIT &&
+	    v4l2_m2m_next_src_buf(ctx->m2m_ctx) == &ctx->empty_flush_buf.vb)
+		return 1;
 
 	if ((ctx->last_decoded_picinfo.pic_w != ctx->picinfo.pic_w) ||
 	    (ctx->last_decoded_picinfo.pic_h != ctx->picinfo.pic_h))

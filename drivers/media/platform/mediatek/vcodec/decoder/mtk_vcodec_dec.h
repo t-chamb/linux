@@ -64,6 +64,7 @@ struct mtk_video_dec_buf {
 	};
 };
 
+void mtk_vdec_stateful_find_header(struct mtk_vcodec_dec_ctx *ctx);
 int mtk_vdec_fb_begin_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir);
 int mtk_vdec_fb_end_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir);
 
