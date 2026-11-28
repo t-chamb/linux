@@ -102,10 +102,14 @@ int vpu_ipi_register(struct platform_device *pdev, enum ipi_id id,
  * @buf:	the data buffer
  * @len:	the data buffer length
  *
- * This function is thread-safe. When this function returns,
- * VPU has received the data and starts the processing.
- * When the processing completes, IPI handler registered
- * by vpu_ipi_register will be called in interrupt context.
+ * This function is thread-safe. It waits for the reply of the VPU, which
+ * the IPI handler registered by vpu_ipi_register is called with, in
+ * interrupt context, before this function returns.
+ *
+ * A reply that does not come in time fails the message. The function then
+ * still waits for the firmware to finish with the message, so that the
+ * caller can release what the message described: it drops the late reply,
+ * or resets the VPU if none comes.
  *
  * Return: Return 0 if sending data successfully, otherwise it is failed.
  **/
