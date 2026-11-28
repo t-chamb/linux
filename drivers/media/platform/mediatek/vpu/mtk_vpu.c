@@ -187,6 +187,26 @@ struct share_obj {
 };
 
 /**
+ * enum vpu_ipi_state - state of the message on one IPI id
+ *
+ * The firmware answers every message with exactly one reply on the same IPI
+ * id, in order, and a client has at most one message in flight per id. A
+ * reply carries no sequence number, so a reply that comes after its sender
+ * gave up must be recognised by the state of the id alone.
+ *
+ * @VPU_IPI_IDLE:	no message in flight, no reply expected
+ * @VPU_IPI_WAITING:	a message was sent and its sender waits for the reply
+ * @VPU_IPI_ACKED:	the reply came and was handed to the client
+ * @VPU_IPI_OWED:	the sender timed out, the reply is still to come
+ */
+enum vpu_ipi_state {
+	VPU_IPI_IDLE,
+	VPU_IPI_WAITING,
+	VPU_IPI_ACKED,
+	VPU_IPI_OWED,
+};
+
+/**
  * struct mtk_vpu - vpu driver data
  * @extmem:		VPU extended memory information
  * @reg:		VPU TCM and configuration registers
@@ -208,11 +228,13 @@ struct share_obj {
  * @wdt_refcnt:		WDT reference count to make sure the watchdog can be
  *			disabled if no other client is using VPU service
  * @ack_wq:		The wait queue for each codec and mdp. When sleeping
- *			processes wake up, they will check the condition
- *			"ipi_id_ack" to run the corresponding action or
+ *			processes wake up, they will check the state of
+ *			their IPI to run the corresponding action or
  *			go back to sleep.
- * @ipi_id_ack:		The ACKs for registered IPI function sending
- *			interrupt to VPU
+ * @ipi_lock:		protects @ipi_state, and serialises the IPI handlers
+ *			of the clients against the timeout of their sender
+ * @ipi_state:		for each IPI id, whether a message is in flight and
+ *			whether its reply is still to come
  *
  */
 struct mtk_vpu {
@@ -230,7 +252,8 @@ struct mtk_vpu {
 	struct mutex vpu_mutex; /* for protecting vpu data data structure */
 	u32 wdt_refcnt;
 	wait_queue_head_t ack_wq;
-	bool ipi_id_ack[IPI_VPU_MAX];
+	spinlock_t ipi_lock; /* for ipi_state and the client IPI handlers */
+	enum vpu_ipi_state ipi_state[IPI_VPU_MAX];
 };
 
 static inline void vpu_cfg_writel(struct mtk_vpu *vpu, u32 val, u32 offset)
@@ -319,13 +342,32 @@ int vpu_ipi_register(struct platform_device *pdev,
 }
 EXPORT_SYMBOL_GPL(vpu_ipi_register);
 
+static enum vpu_ipi_state vpu_ipi_get_state(struct mtk_vpu *vpu,
+					    enum ipi_id id)
+{
+	return READ_ONCE(vpu->ipi_state[id]);
+}
+
+/* After a reset or a new boot of the VPU, no reply is due on any IPI. */
+static void vpu_ipi_forget(struct mtk_vpu *vpu)
+{
+	unsigned long flags;
+	int id;
+
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	for (id = 0; id < IPI_VPU_MAX; id++)
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+	wake_up(&vpu->ack_wq);
+}
+
 int vpu_ipi_send(struct platform_device *pdev,
 		 enum ipi_id id, void *buf,
 		 unsigned int len)
 {
 	struct mtk_vpu *vpu = platform_get_drvdata(pdev);
 	struct share_obj __iomem *send_obj = vpu->send_buf;
-	unsigned long timeout;
+	unsigned long timeout, flags;
 	int ret = 0;
 
 	if (id <= IPI_VPU_INIT || id >= IPI_VPU_MAX ||
@@ -345,7 +387,28 @@ int vpu_ipi_send(struct platform_device *pdev,
 		goto clock_disable;
 	}
 
+	/*
+	 * The reply to an earlier message that timed out may still come. Wait
+	 * for it, so that it cannot be taken for the reply to this message.
+	 */
+	if (!wait_event_timeout(vpu->ack_wq,
+				vpu_ipi_get_state(vpu, id) != VPU_IPI_OWED,
+				msecs_to_jiffies(IPI_TIMEOUT_MS))) {
+		dev_err(vpu->dev,
+			"vpu ipi %d: an earlier message is still unanswered\n",
+			id);
+		ret = -EBUSY;
+		goto clock_disable;
+	}
+
 	mutex_lock(&vpu->vpu_mutex);
+
+	/* a watchdog reset may have stopped the VPU while this waited */
+	if (!vpu_running(vpu)) {
+		dev_err(vpu->dev, "%s: VPU was reset while waiting\n", __func__);
+		ret = -EINVAL;
+		goto mut_unlock;
+	}
 
 	 /* Wait until VPU receives the last command */
 	timeout = jiffies + msecs_to_jiffies(IPI_TIMEOUT_MS);
@@ -362,7 +425,10 @@ int vpu_ipi_send(struct platform_device *pdev,
 	writel(len, &send_obj->len);
 	writel(id, &send_obj->id);
 
-	vpu->ipi_id_ack[id] = false;
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	vpu->ipi_state[id] = VPU_IPI_WAITING;
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+
 	/* send the command to VPU */
 	vpu_cfg_writel(vpu, 0x1, HOST_TO_VPU);
 
@@ -370,11 +436,32 @@ int vpu_ipi_send(struct platform_device *pdev,
 
 	/* wait for VPU's ACK */
 	timeout = msecs_to_jiffies(IPI_TIMEOUT_MS);
-	ret = wait_event_timeout(vpu->ack_wq, vpu->ipi_id_ack[id], timeout);
-	vpu->ipi_id_ack[id] = false;
-	if (ret == 0) {
-		dev_err(vpu->dev, "vpu ipi %d ack time out !\n", id);
+	wait_event_timeout(vpu->ack_wq,
+			   vpu_ipi_get_state(vpu, id) != VPU_IPI_WAITING,
+			   timeout);
+
+	/*
+	 * Decide under the lock, so that a reply racing with the timeout is
+	 * either handed to the client before the sender returns, or dropped.
+	 */
+	spin_lock_irqsave(&vpu->ipi_lock, flags);
+	switch (vpu->ipi_state[id]) {
+	case VPU_IPI_ACKED:
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+		break;
+	case VPU_IPI_WAITING:
+		vpu->ipi_state[id] = VPU_IPI_OWED;
 		ret = -EIO;
+		break;
+	default:
+		/* the VPU was reset meanwhile: no reply will come */
+		ret = -EIO;
+		break;
+	}
+	spin_unlock_irqrestore(&vpu->ipi_lock, flags);
+
+	if (ret) {
+		dev_err(vpu->dev, "vpu ipi %d ack time out !\n", id);
 		vpu_dump_status(vpu);
 		goto clock_disable;
 	}
@@ -409,6 +496,7 @@ static void vpu_wdt_reset_func(struct work_struct *ws)
 	vpu->fw_loaded = false;
 	mutex_unlock(&vpu->vpu_mutex);
 	vpu_clock_disable(vpu);
+	vpu_ipi_forget(vpu);
 
 	for (index = 0; index < VPU_RST_MAX; index++) {
 		if (handler[index].reset_func) {
@@ -617,6 +705,7 @@ int vpu_load_firmware(struct platform_device *pdev)
 	}
 
 	/* boot up vpu */
+	vpu_ipi_forget(vpu);
 	vpu_cfg_writel(vpu, 0x1, VPU_RESET);
 
 	ret = wait_event_interruptible_timeout(run->wq,
@@ -757,19 +846,55 @@ static void vpu_ipi_handler(struct mtk_vpu *vpu)
 	struct share_obj __iomem *rcv_obj = vpu->recv_buf;
 	struct vpu_ipi_desc *ipi_desc = vpu->ipi_desc;
 	unsigned char data[SHARE_BUF_SIZE];
-	s32 id = readl(&rcv_obj->id);
+	u32 id = readl(&rcv_obj->id);
+	enum vpu_ipi_state state;
 
 	memcpy_fromio(data, rcv_obj->share_buf, sizeof(data));
-	if (id < IPI_VPU_MAX && ipi_desc[id].handler) {
+	if (id >= IPI_VPU_MAX || !ipi_desc[id].handler) {
+		dev_err(vpu->dev, "No such ipi id = %d\n", id);
+		return;
+	}
+
+	/* The boot message is the one message that answers nothing. */
+	if (id == IPI_VPU_INIT) {
 		ipi_desc[id].handler(data, readl(&rcv_obj->len),
 				     ipi_desc[id].priv);
-		if (id > IPI_VPU_INIT) {
-			vpu->ipi_id_ack[id] = true;
-			wake_up(&vpu->ack_wq);
-		}
-	} else {
-		dev_err(vpu->dev, "No such ipi id = %d\n", id);
+		return;
 	}
+
+	/*
+	 * Only the reply to the message whose sender is still waiting goes to
+	 * the client. A late reply to a message that timed out describes a
+	 * request the client has given up on, possibly for an instance that
+	 * no longer exists: drop it. The client handler runs under ipi_lock,
+	 * so that the sender cannot time out and return while it runs.
+	 */
+	spin_lock(&vpu->ipi_lock);
+	state = vpu->ipi_state[id];
+	switch (state) {
+	case VPU_IPI_WAITING:
+		ipi_desc[id].handler(data, readl(&rcv_obj->len),
+				     ipi_desc[id].priv);
+		vpu->ipi_state[id] = VPU_IPI_ACKED;
+		break;
+	case VPU_IPI_OWED:
+		vpu->ipi_state[id] = VPU_IPI_IDLE;
+		break;
+	default:
+		break;
+	}
+	spin_unlock(&vpu->ipi_lock);
+
+	if (state == VPU_IPI_OWED)
+		dev_warn(vpu->dev,
+			 "vpu ipi %d: late reply to a timed-out message dropped\n",
+			 id);
+	else if (state != VPU_IPI_WAITING)
+		dev_warn_ratelimited(vpu->dev,
+				     "vpu ipi %d: reply without a message dropped\n",
+				     id);
+
+	wake_up(&vpu->ack_wq);
 }
 
 static int vpu_ipi_init(struct mtk_vpu *vpu)
@@ -886,6 +1011,7 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 	}
 	INIT_WORK(&vpu->wdt.ws, vpu_wdt_reset_func);
 	mutex_init(&vpu->vpu_mutex);
+	spin_lock_init(&vpu->ipi_lock);
 
 	ret = vpu_clock_enable(vpu);
 	if (ret) {
