@@ -730,6 +730,9 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 			mtk_v4l2_venc_dbg(1, ctx, "Capture stream is off. No need to flush.");
 			return 0;
 		}
+		/* already stopped by an earlier drain */
+		if (ctx->has_stopped)
+			return 0;
 		ctx->is_flushing = true;
 		v4l2_m2m_buf_queue(ctx->m2m_ctx, &ctx->empty_flush_buf.vb);
 		v4l2_m2m_try_schedule(ctx->m2m_ctx);
@@ -737,6 +740,10 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 
 	case V4L2_ENC_CMD_START:
 		vb2_clear_last_buffer_dequeued(dst_vq);
+		if (ctx->has_stopped) {
+			WRITE_ONCE(ctx->has_stopped, false);
+			v4l2_m2m_try_schedule(ctx->m2m_ctx);
+		}
 		break;
 
 	default:
@@ -965,6 +972,14 @@ static void vb2ops_venc_stop_streaming(struct vb2_queue *q)
 
 	mtk_v4l2_venc_dbg(2, ctx, "[%d]-> type=%d", ctx->id, q->type);
 
+	/*
+	 * STREAMOFF of either queue restarts an encoder stopped by a drain.
+	 * vb2 forgets the LAST buffer of the CAPTURE queue when it stops.
+	 */
+	if (ctx->has_stopped && V4L2_TYPE_IS_OUTPUT(q->type))
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
+	WRITE_ONCE(ctx->has_stopped, false);
+
 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		while ((dst_buf = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
 			vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
@@ -1191,6 +1206,11 @@ static void mtk_venc_worker(struct work_struct *work)
 			.type = V4L2_EVENT_EOS,
 		};
 
+		/*
+		 * The drain is complete: OUTPUT buffers queued from now on are
+		 * not encoded until the encoder is restarted.
+		 */
+		WRITE_ONCE(ctx->has_stopped, true);
 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
 		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
@@ -1274,6 +1294,10 @@ static int m2mops_venc_job_ready(void *m2m_priv)
 		mtk_v4l2_venc_dbg(3, ctx, "[%d]Not ready: state=0x%x.", ctx->id, ctx->state);
 		return 0;
 	}
+
+	/* stopped after a drain, until restarted */
+	if (READ_ONCE(ctx->has_stopped))
+		return 0;
 
 	return 1;
 }
