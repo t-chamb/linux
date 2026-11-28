@@ -577,6 +577,17 @@ static int mtk_mdp_m2m_queue_setup(struct vb2_queue *vq,
 	int i;
 
 	frame = mtk_mdp_ctx_get_frame(ctx, vq->type);
+
+	/* CREATE_BUFS: the buffers must fit the current format */
+	if (*num_planes) {
+		if (*num_planes != frame->fmt->num_planes)
+			return -EINVAL;
+		for (i = 0; i < frame->fmt->num_planes; i++)
+			if (sizes[i] < frame->payload[i])
+				return -EINVAL;
+		return 0;
+	}
+
 	*num_planes = frame->fmt->num_planes;
 	for (i = 0; i < frame->fmt->num_planes; i++)
 		sizes[i] = frame->payload[i];
@@ -593,6 +604,21 @@ static int mtk_mdp_m2m_buf_prepare(struct vb2_buffer *vb)
 	int i;
 
 	frame = mtk_mdp_ctx_get_frame(ctx, vb->vb2_queue->type);
+
+	/*
+	 * The hardware reads and writes as much of each plane as the format
+	 * says, whatever the buffer: a DMABUF or a buffer from CREATE_BUFS can
+	 * be smaller.
+	 */
+	for (i = 0; i < frame->fmt->num_planes; i++) {
+		if (vb2_plane_size(vb, i) < frame->payload[i]) {
+			dev_dbg(&ctx->mdp_dev->pdev->dev,
+				"[%d] plane %d is %lu bytes, needs %lu\n",
+				ctx->id, i, vb2_plane_size(vb, i),
+				frame->payload[i]);
+			return -EINVAL;
+		}
+	}
 
 	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		for (i = 0; i < frame->fmt->num_planes; i++)
@@ -721,9 +747,13 @@ static int mtk_mdp_m2m_s_fmt_mplane(struct file *file, void *fh,
 		return -EINVAL;
 	}
 
+	/*
+	 * Allocated buffers have the plane count and sizes of the format they
+	 * were allocated for: no change until they are freed.
+	 */
 	vq = v4l2_m2m_get_vq(ctx->m2m_ctx, f->type);
-	if (vb2_is_streaming(vq)) {
-		dev_info(&ctx->mdp_dev->pdev->dev, "queue %d busy", f->type);
+	if (vb2_is_busy(vq)) {
+		dev_dbg(&ctx->mdp_dev->pdev->dev, "queue %d busy", f->type);
 		return -EBUSY;
 	}
 
