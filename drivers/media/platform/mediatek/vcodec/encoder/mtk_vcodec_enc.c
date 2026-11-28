@@ -295,7 +295,7 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 {
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
 	int tmp_w, tmp_h;
-	unsigned int max_width, max_height;
+	unsigned int max_width, max_height, bpl;
 
 	pix_fmt_mp->field = V4L2_FIELD_NONE;
 
@@ -334,28 +334,32 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			  pix_fmt_mp->plane_fmt[0].sizeimage,
 			  pix_fmt_mp->plane_fmt[1].sizeimage);
 
+	/*
+	 * The hardware reads the luma plane with a pitch of the buffer width
+	 * given to the firmware, and the chroma planes with the matching pitch,
+	 * so a larger bytesperline can be honoured. It is aligned like the
+	 * width. Every plane is followed by padding the hardware may read.
+	 */
+	bpl = clamp(ALIGN(pix_fmt_mp->plane_fmt[0].bytesperline, 16),
+		    pix_fmt_mp->width, max_width);
+
 	pix_fmt_mp->num_planes = fmt->num_planes;
 	pix_fmt_mp->plane_fmt[0].sizeimage =
-			pix_fmt_mp->width * pix_fmt_mp->height +
-			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
-	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
+			bpl * pix_fmt_mp->height + bpl * 2 * 16;
+	pix_fmt_mp->plane_fmt[0].bytesperline = bpl;
 
 	if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
-			(ALIGN(pix_fmt_mp->width, 16) * 16);
+			(bpl * pix_fmt_mp->height) / 2 + bpl * 16;
 		pix_fmt_mp->plane_fmt[2].sizeimage = 0;
-		pix_fmt_mp->plane_fmt[1].bytesperline =
-						pix_fmt_mp->width;
+		pix_fmt_mp->plane_fmt[1].bytesperline = bpl;
 		pix_fmt_mp->plane_fmt[2].bytesperline = 0;
 	} else if (pix_fmt_mp->num_planes == 3) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 		pix_fmt_mp->plane_fmt[2].sizeimage =
-			(pix_fmt_mp->width * pix_fmt_mp->height) / 4 +
-			((ALIGN(pix_fmt_mp->width, 16) / 2) * 16);
+			(bpl * pix_fmt_mp->height) / 4 + (bpl / 2) * 16;
 		pix_fmt_mp->plane_fmt[1].bytesperline =
-			pix_fmt_mp->plane_fmt[2].bytesperline =
-			pix_fmt_mp->width / 2;
+			pix_fmt_mp->plane_fmt[2].bytesperline = bpl / 2;
 	}
 
 	pix_fmt_mp->flags = 0;
@@ -392,8 +396,8 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	/* Config visible resolution */
 	param->width = q_data_src->visible_width;
 	param->height = q_data_src->visible_height;
-	/* Config coded resolution */
-	param->buf_width = q_data_src->coded_width;
+	/* Config coded resolution, the buffer width is the luma pitch */
+	param->buf_width = q_data_src->bytesperline[0];
 	param->buf_height = q_data_src->coded_height;
 	param->frm_rate = enc_params->framerate_num /
 			enc_params->framerate_denom;
