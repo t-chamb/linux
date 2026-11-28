@@ -64,6 +64,9 @@ struct mtk_video_dec_buf {
 	};
 };
 
+int mtk_vdec_fb_begin_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir);
+int mtk_vdec_fb_end_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir);
+
 extern const struct v4l2_ioctl_ops mtk_vdec_ioctl_ops;
 extern const struct v4l2_m2m_ops mtk_vdec_m2m_ops;
 extern const struct media_device_ops mtk_vcodec_media_ops;

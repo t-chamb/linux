@@ -451,6 +451,46 @@ static bool vp9_add_to_fb_disp_list(struct vdec_vp9_inst *inst,
 	return true;
 }
 
+/*
+ * Copy a decoded frame with the CPU. The super frame reference buffers are
+ * coherent, CAPTURE buffers may be cached (V4L2_MEMORY_FLAG_NON_COHERENT, or a
+ * cached DMABUF): the caches have to be invalidated for what the hardware
+ * wrote to the source and cleaned for what the CPU writes to the destination.
+ * The source is only read, so for a DMABUF only its writers are waited for.
+ */
+static void vp9_copy_fb(struct vdec_vp9_inst *inst, struct vdec_fb *dst,
+			struct vdec_fb *src)
+{
+	bool src_cached = !vp9_is_sf_ref_fb(inst, src);
+	bool dst_cached = !vp9_is_sf_ref_fb(inst, dst);
+	int err;
+
+	if (src_cached) {
+		err = mtk_vdec_fb_begin_cpu_access(src, DMA_FROM_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "CPU read access to a frame: %d", err);
+	}
+	if (dst_cached) {
+		err = mtk_vdec_fb_begin_cpu_access(dst, DMA_TO_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "CPU write access to a frame: %d", err);
+	}
+
+	memcpy(dst->base_y.va, src->base_y.va, src->base_y.size);
+	memcpy(dst->base_c.va, src->base_c.va, src->base_c.size);
+
+	if (dst_cached) {
+		err = mtk_vdec_fb_end_cpu_access(dst, DMA_TO_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "ending CPU write access to a frame: %d", err);
+	}
+	if (src_cached) {
+		err = mtk_vdec_fb_end_cpu_access(src, DMA_FROM_DEVICE);
+		if (err)
+			mtk_vdec_err(inst->ctx, "ending CPU read access to a frame: %d", err);
+	}
+}
+
 /* If any buffer updating is signaled it should be done here. */
 static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 {
@@ -478,12 +518,7 @@ static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 			frm_to_show->fb->base_y.size) &&
 			(inst->cur_fb->base_c.size >=
 			frm_to_show->fb->base_c.size)) {
-			memcpy((void *)inst->cur_fb->base_y.va,
-				(void *)frm_to_show->fb->base_y.va,
-				frm_to_show->fb->base_y.size);
-			memcpy((void *)inst->cur_fb->base_c.va,
-				(void *)frm_to_show->fb->base_c.va,
-				frm_to_show->fb->base_c.size);
+			vp9_copy_fb(inst, inst->cur_fb, frm_to_show->fb);
 		} else {
 			/* After resolution change case, current CAPTURE buffer
 			 * may have less buffer size than frm_to_show buffer

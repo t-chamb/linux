@@ -750,6 +750,61 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+/**
+ * mtk_vdec_fb_begin_cpu_access - prepare a CAPTURE frame buffer for CPU access
+ * @fb: the frame buffer of a CAPTURE buffer
+ * @dir: DMA_FROM_DEVICE to read it, DMA_TO_DEVICE to write it
+ *
+ * Makes what the hardware wrote to the buffer visible through the kernel
+ * mappings in @fb, for a buffer that is not coherent (V4L2_MEMORY_FLAG_NON_COHERENT
+ * or a cached DMABUF). Must be followed by mtk_vdec_fb_end_cpu_access().
+ *
+ * Return: 0 on success, else the error of the first plane that failed.
+ */
+int mtk_vdec_fb_begin_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir)
+{
+	struct mtk_video_dec_buf *buf =
+		container_of(fb, struct mtk_video_dec_buf, frame_buffer);
+	struct vb2_buffer *vb = &buf->m2m_buf.vb.vb2_buf;
+	unsigned int i;
+	int ret = 0, err;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		err = vb2_dma_contig_plane_begin_cpu_access(vb, i, dir);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
+/**
+ * mtk_vdec_fb_end_cpu_access - end CPU access to a CAPTURE frame buffer
+ * @fb: the frame buffer of a CAPTURE buffer
+ * @dir: the direction given to mtk_vdec_fb_begin_cpu_access()
+ *
+ * Makes what the CPU wrote through the kernel mappings in @fb visible to the
+ * hardware and to userspace.
+ *
+ * Return: 0 on success, else the error of the first plane that failed.
+ */
+int mtk_vdec_fb_end_cpu_access(struct vdec_fb *fb, enum dma_data_direction dir)
+{
+	struct mtk_video_dec_buf *buf =
+		container_of(fb, struct mtk_video_dec_buf, frame_buffer);
+	struct vb2_buffer *vb = &buf->m2m_buf.vb.vb2_buf;
+	unsigned int i;
+	int ret = 0, err;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		err = vb2_dma_contig_plane_end_cpu_access(vb, i, dir);
+		if (err && !ret)
+			ret = err;
+	}
+
+	return ret;
+}
+
 int vb2ops_vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 			    unsigned int *nplanes, unsigned int sizes[],
 			    struct device *alloc_devs[])
@@ -1032,6 +1087,11 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->lock		= &ctx->dev->dev_mutex;
 	dst_vq->dev             = &ctx->dev->plat_dev->dev;
 	dst_vq->allow_cache_hints = 1;
+	/*
+	 * The hardware reads reference frames from CAPTURE buffers, and the
+	 * MT8173 VP9 decoder copies frames between them with the CPU.
+	 */
+	dst_vq->bidirectional = !ctx->dev->vdec_pdata->uses_stateless_api;
 
 	ret = vb2_queue_init(dst_vq);
 	if (ret)
