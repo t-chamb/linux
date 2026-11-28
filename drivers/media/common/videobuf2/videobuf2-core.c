@@ -1412,6 +1412,19 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			goto err_put_planes;
 		}
 
+		/*
+		 * The allocators check this when they attach the dma_buf, but
+		 * a plane that shares the dma_buf of an earlier plane uses its
+		 * attachment and is not attached again. -EFAULT, as from the
+		 * allocators.
+		 */
+		if (planes[plane].length > dbuf->size) {
+			dprintk(q, 1, "invalid dmabuf length %u for plane %d, dmabuf size %zu\n",
+				planes[plane].length, plane, dbuf->size);
+			ret = -EFAULT;
+			goto err_put_planes;
+		}
+
 		/* Skip the plane if already verified */
 		if (dbuf == vb->planes[plane].dbuf &&
 		    vb->planes[plane].length == planes[plane].length)
