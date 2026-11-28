@@ -132,7 +132,8 @@ struct platform_device *vpu_get_plat_device(struct platform_device *pdev);
  * @priv:		the private data for reset function
  * @id:			reset id
  *
- * Register a handler performing own tasks when vpu reset by watchdog
+ * Register a handler performing own tasks when vpu reset by watchdog.
+ * Several clients may register for the same reset id.
  *
  * Return: Return 0 if the handler is added successfully,
  * otherwise it is failed.
@@ -140,6 +141,16 @@ struct platform_device *vpu_get_plat_device(struct platform_device *pdev);
 int vpu_wdt_reg_handler(struct platform_device *pdev,
 			void vpu_wdt_reset_func(void *priv),
 			void *priv, enum rst_id id);
+
+/**
+ * vpu_wdt_unreg_handler - unregister the VPU watchdog handlers of a client
+ *
+ * @pdev:	VPU platform device
+ * @priv:	the private data the handlers were registered with
+ *
+ * After this returns, none of those handlers runs or will run.
+ **/
+void vpu_wdt_unreg_handler(struct platform_device *pdev, void *priv);
 
 /**
  * vpu_get_vdec_hw_capa - get video decoder hardware capability
