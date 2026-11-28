@@ -61,6 +61,11 @@
 #define VPU_DMEM_EXT1_ADDR	0x0018
 #define HOST_TO_VPU		0x0024
 #define VPU_IDLE_REG		0x002C
+#define VPU_INT_STATUS		0x0034
+#define VPU_PC_REG		0x0060
+#define VPU_SP_REG		0x0064
+#define VPU_RA_REG		0x0068
+#define VPU_WDT_REG		0x0084
 
 /*
  * SCPSYS (SPM) register that powers the TCM SRAM: one power-down bit per
@@ -68,11 +73,6 @@
  */
 #define SPM_MD32_SRAM_CON	0x02c8
 #define MD32_SRAM_PDN		GENMASK(3, 0)
-#define VPU_INT_STATUS		0x0034
-#define VPU_PC_REG		0x0060
-#define VPU_SP_REG		0x0064
-#define VPU_RA_REG		0x0068
-#define VPU_WDT_REG		0x0084
 
 /* vpu inter-processor communication interrupt */
 #define VPU_IPC_INT		BIT(8)
@@ -959,6 +959,8 @@ static struct dentry *vpu_debugfs;
 static int vpu_sram_power_on(struct mtk_vpu *vpu)
 {
 	struct regmap *scpsys;
+	unsigned int val;
+	int ret;
 
 	scpsys = syscon_regmap_lookup_by_phandle_optional(vpu->dev->of_node,
 							  "mediatek,scpsys");
@@ -968,7 +970,22 @@ static int vpu_sram_power_on(struct mtk_vpu *vpu)
 	if (!scpsys)
 		return 0;
 
-	return regmap_clear_bits(scpsys, SPM_MD32_SRAM_CON, MD32_SRAM_PDN);
+	ret = regmap_clear_bits(scpsys, SPM_MD32_SRAM_CON, MD32_SRAM_PDN);
+	if (ret)
+		return ret;
+
+	/* the SPM can lock its registers against the normal world */
+	ret = regmap_read(scpsys, SPM_MD32_SRAM_CON, &val);
+	if (ret)
+		return ret;
+	if (val & MD32_SRAM_PDN) {
+		dev_warn(vpu->dev,
+			 "TCM SRAM still powered down (0x%08x), SPM register writes locked?\n",
+			 val);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static int mtk_vpu_probe(struct platform_device *pdev)
