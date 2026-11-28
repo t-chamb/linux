@@ -203,6 +203,12 @@ static void mtk_vdec_queue_res_chg_event(struct mtk_vcodec_dec_ctx *ctx)
  * read-ahead of the bitstream reader (MTK_VDEC_BS_TAIL). So is one that ends
  * closer than that to the end of its plane, where the next IOVA page need not
  * be mapped.
+ *
+ * The decoders also read the bitstream with the CPU (H.264 NAL units, VP8 and
+ * VP9 frame headers, the VP9 super frame index), and the copy is made with
+ * it: the CPU access to the plane is begun here and ended by
+ * mtk_vdec_put_bs(), after the decoder is done with the bitstream, so that an
+ * imported DMABUF whose exporter caches it is read as its writer left it.
  */
 static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 			   struct vb2_v4l2_buffer *src_buf,
@@ -210,10 +216,15 @@ static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 {
 	struct vb2_plane *plane = &src_buf->vb2_buf.planes[0];
 	struct mtk_vcodec_mem *copy = &ctx->bs_copy;
+	int ret;
 
 	bs->va = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
 	if (!bs->va)
 		return -EFAULT;
+	ret = vb2_dma_contig_plane_begin_cpu_access(&src_buf->vb2_buf, 0,
+						    DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
 	bs->va += plane->data_offset;
 	bs->dma_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0) +
 		       plane->data_offset;
@@ -229,6 +240,8 @@ static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 		copy->size = ALIGN(bs->size + MTK_VDEC_BS_TAIL, SZ_64K);
 		if (mtk_vcodec_mem_alloc(ctx, copy)) {
 			copy->size = 0;
+			vb2_dma_contig_plane_end_cpu_access(&src_buf->vb2_buf, 0,
+							    DMA_FROM_DEVICE);
 			return -ENOMEM;
 		}
 	}
@@ -237,6 +250,12 @@ static int mtk_vdec_get_bs(struct mtk_vcodec_dec_ctx *ctx,
 	bs->dma_addr = copy->dma_addr;
 
 	return 0;
+}
+
+/* ends the CPU access to the bitstream begun by mtk_vdec_get_bs() */
+static void mtk_vdec_put_bs(struct vb2_v4l2_buffer *src_buf)
+{
+	vb2_dma_contig_plane_end_cpu_access(&src_buf->vb2_buf, 0, DMA_FROM_DEVICE);
 }
 
 static int mtk_vdec_flush_decoder(struct mtk_vcodec_dec_ctx *ctx)
@@ -421,6 +440,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 	src_buf_info->used = true;
 
 	ret = vdec_if_decode(ctx, &buf, pfb, &res_chg);
+	mtk_vdec_put_bs(src_buf);
 
 	if (ret) {
 		mtk_v4l2_vdec_err(ctx,
@@ -507,6 +527,7 @@ void mtk_vdec_stateful_find_header(struct mtk_vcodec_dec_ctx *ctx)
 				  src_mem.size);
 
 		ret = vdec_if_decode(ctx, &src_mem, NULL, &res_chg);
+		mtk_vdec_put_bs(src_buf);
 		if (ret || !res_chg) {
 			/*
 			 * fb == NULL means to parse SPS/PPS header or
