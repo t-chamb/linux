@@ -188,6 +188,8 @@ struct vdec_vp9_vsi {
  * @mem : instance memory information
  * @sf_bs_copy : the sub-frame of a super frame that is being decoded
  * @need_key : skip frames up to a key frame (at the start and after a reset)
+ * @refused_keys : key frames the firmware refused in a row while looking for
+ *	the stream header
  */
 struct vdec_vp9_inst {
 	struct mtk_vcodec_mem mv_buf;
@@ -206,6 +208,7 @@ struct vdec_vp9_inst {
 	struct mtk_vcodec_mem mem;
 	struct mtk_vcodec_mem sf_bs_copy;
 	bool need_key;
+	unsigned int refused_keys;
 };
 
 static bool vp9_is_sf_ref_fb(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -362,6 +365,19 @@ static int vp9_get_sf_ref_fb(struct vdec_vp9_inst *inst)
 	return idx;
 }
 
+/* the largest picture the decoder takes */
+static void vp9_max_pic_size(struct vdec_vp9_inst *inst, unsigned int *w,
+			     unsigned int *h)
+{
+	if (!(inst->ctx->dev->dec_capability & VCODEC_CAPABILITY_4K_DISABLED)) {
+		*w = VCODEC_DEC_4K_CODED_WIDTH;
+		*h = VCODEC_DEC_4K_CODED_HEIGHT;
+	} else {
+		*w = MTK_VDEC_MAX_W;
+		*h = MTK_VDEC_MAX_H;
+	}
+}
+
 static bool vp9_alloc_work_buf(struct vdec_vp9_inst *inst)
 {
 	struct vdec_vp9_vsi *vsi = inst->vsi;
@@ -371,15 +387,7 @@ static bool vp9_alloc_work_buf(struct vdec_vp9_inst *inst)
 	unsigned int max_pic_w;
 	unsigned int max_pic_h;
 
-
-	if (!(inst->ctx->dev->dec_capability &
-		VCODEC_CAPABILITY_4K_DISABLED)) {
-		max_pic_w = VCODEC_DEC_4K_CODED_WIDTH;
-		max_pic_h = VCODEC_DEC_4K_CODED_HEIGHT;
-	} else {
-		max_pic_w = MTK_VDEC_MAX_W;
-		max_pic_h = MTK_VDEC_MAX_H;
-	}
+	vp9_max_pic_size(inst, &max_pic_w, &max_pic_h);
 
 	if ((vsi->pic_w > max_pic_w) ||
 		(vsi->pic_h > max_pic_h)) {
@@ -925,6 +933,69 @@ static unsigned int vp9_frame_profile(const struct mtk_vcodec_mem *bs)
 	return ((p[0] >> 5) & 1) | ((p[0] >> 3) & 2);
 }
 
+/*
+ * The frame size of a profile 0 key frame (vp9_is_key_frame()), from its
+ * uncompressed header: the first byte, the sync code 49 83 42, the colour
+ * space (3 bits) and, unless it is RGB, which profile 0 does not have, the
+ * colour range (1 bit), then frame_width_minus_1 and frame_height_minus_1
+ * (16 bits each). False if the header is not one of a profile 0 key frame.
+ */
+static bool vp9_key_frame_size(const struct mtk_vcodec_mem *bs, unsigned int *w,
+			       unsigned int *h)
+{
+	const u8 *p = bs->va;
+	u64 bits;
+
+	if (bs->size < 10 || p[1] != 0x49 || p[2] != 0x83 || p[3] != 0x42 ||
+	    (p[4] >> 5) == 7)
+		return false;
+
+	/* bit 4 of byte 4 is the colour range: the size starts at bit 3 */
+	bits = (u64)p[4] << 32 | (u64)p[5] << 24 | p[6] << 16 | p[7] << 8 | p[8];
+	*w = ((bits >> 20) & 0xffff) + 1;
+	*h = ((bits >> 4) & 0xffff) + 1;
+
+	return true;
+}
+
+/* refused key frames in a row after which the stream is taken as undecodable */
+#define VP9_MAX_REFUSED_KEYS	2
+
+/*
+ * Looking for the stream header (no frame buffer yet), the firmware answered
+ * that it cannot parse a profile 0 key frame. A corrupt frame is no stream
+ * header: the decoder waits for the next key frame, as a software decoder
+ * would. A key frame larger than the decoder takes, a second refusal in a
+ * row, a profile the firmware does not decode (profile 2 is refused alike)
+ * and an IPI failure (no answer) stay errors, so that a stream the hardware
+ * cannot decode fails instead of being skipped for ever.
+ */
+static bool vp9_skip_refused_key(struct vdec_vp9_inst *inst,
+				 const struct mtk_vcodec_mem *bs,
+				 const struct vdec_fb *fb)
+{
+	unsigned int w, h, max_w, max_h;
+
+	if (fb || !inst->vpu.fw_refused || !vp9_is_key_frame(bs) ||
+	    vp9_frame_profile(bs))
+		return false;
+
+	vp9_max_pic_size(inst, &max_w, &max_h);
+	if (vp9_key_frame_size(bs, &w, &h) && (w > max_w || h > max_h)) {
+		mtk_vdec_err(inst->ctx, "key frame of %ux%u refused: larger than %ux%u",
+			     w, h, max_w, max_h);
+		return false;
+	}
+
+	if (++inst->refused_keys >= VP9_MAX_REFUSED_KEYS) {
+		mtk_vdec_err(inst->ctx, "%u key frames refused in a row",
+			     inst->refused_keys);
+		return false;
+	}
+
+	return true;
+}
+
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			   struct vdec_fb *fb, bool *res_chg)
 {
@@ -941,6 +1012,7 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		mtk_vdec_debug(inst->ctx, "[EOS]");
 		vp9_reset(inst);
 		inst->need_key = true;
+		inst->refused_keys = 0;
 		return ret;
 	}
 
@@ -1007,22 +1079,26 @@ static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		ret = vpu_dec_start(&inst->vpu, data, 3);
 		if (ret) {
 			mtk_vdec_err(inst->ctx, "vpu_dec_start failed: %d", ret);
-			/*
-			 * Looking for the stream header (no frame buffer yet),
-			 * the firmware answered that it cannot parse a profile 0
-			 * key frame: the frame is corrupt. It is no stream header,
-			 * so wait for the next key frame instead of failing the
-			 * context, as a software decoder would. A profile the
-			 * firmware does not decode stays an error.
-			 */
-			if (!fb && inst->vpu.signaled && !vp9_frame_profile(bs)) {
+			if (vp9_skip_refused_key(inst, bs, fb)) {
 				mtk_vdec_err(inst->ctx,
 					     "key frame refused, waiting for the next one");
+				/*
+				 * What the firmware made of the refused frame's
+				 * super frame index must not apply to the next
+				 * key frame. Not vp9_reset(): before the stream
+				 * header it would allocate super frame reference
+				 * buffers of no size.
+				 */
+				vsi->sf_init = 0;
+				vsi->sf_frm_cnt = 0;
+				vsi->sf_frm_idx = 0;
 				inst->need_key = true;
 				return 0;
 			}
 			goto DECODE_ERROR;
 		}
+		if (!fb)
+			inst->refused_keys = 0;
 
 		if (vsi->show_frame & BIT(1)) {
 			memset(inst->seg_id_buf.va, 0, inst->seg_id_buf.size);
