@@ -383,12 +383,29 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		goto out;
 	}
 
+	/*
+	 * Shared mappings only. A private one never showed the region's data:
+	 * older kernels made it zero-filled anonymous memory, and since 7.4 a
+	 * hook cannot do that any more (a NULL vm_ops becomes the dummy one,
+	 * and the first access raises SIGBUS). Android maps ashmem shared.
+	 */
+	if (!(vma->vm_flags & VM_MAYSHARE)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	/* requested protection bits must match our allowed protection mask */
 	if ((vma->vm_flags & ~calc_vm_prot_bits(asma->prot_mask, 0)) &
 	    calc_vm_prot_bits(PROT_MASK, 0)) {
 		ret = -EPERM;
 		goto out;
 	}
+	/*
+	 * Keep mprotect() from adding what the mask lacks. mm lets this hook
+	 * clear VM_MAYWRITE of a shared mapping because the hook maps the
+	 * region's own shmem file in place of the ashmem file (below). Without
+	 * VM_SHARED (an fd not open for writing) do_mmap() cleared it already.
+	 */
 	vm_flags_clear(vma, calc_vm_may_flags(~asma->prot_mask));
 
 	if (!asma->file) {
@@ -417,6 +434,8 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		 */
 		if (!vmfile_fops.mmap) {
 			vmfile_fops = *vmfile->f_op;
+			/* shmem has .mmap_prepare: a file has one hook or the other */
+			vmfile_fops.mmap_prepare = NULL;
 			vmfile_fops.mmap = ashmem_vmfile_mmap;
 			vmfile_fops.get_unmapped_area =	mm_get_unmapped_area;
 		}
@@ -428,14 +447,10 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 	 * XXX - Reworked to use shmem_zero_setup() instead of
 	 * shmem_set_file while we're in staging. -jstultz
 	 */
-	if (vma->vm_flags & VM_SHARED) {
-		ret = shmem_zero_setup(vma);
-		if (ret) {
-			fput(asma->file);
-			goto out;
-		}
-	} else {
-		vma_set_anonymous(vma);
+	ret = shmem_zero_setup(vma);
+	if (ret) {
+		fput(asma->file);
+		goto out;
 	}
 
 	vma_set_file(vma, asma->file);
