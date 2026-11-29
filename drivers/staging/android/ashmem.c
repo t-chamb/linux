@@ -367,6 +367,7 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	static struct file_operations vmfile_fops;
 	struct ashmem_area *asma = file->private_data;
+	vm_flags_t may_clear;
 	int ret = 0;
 
 	mutex_lock(&ashmem_mutex);
@@ -383,17 +384,6 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		goto out;
 	}
 
-	/*
-	 * Shared mappings only. A private one never showed the region's data:
-	 * older kernels made it zero-filled anonymous memory, and since 7.4 a
-	 * hook cannot do that any more (a NULL vm_ops becomes the dummy one,
-	 * and the first access raises SIGBUS). Android maps ashmem shared.
-	 */
-	if (!(vma->vm_flags & VM_MAYSHARE)) {
-		ret = -EINVAL;
-		goto out;
-	}
-
 	/* requested protection bits must match our allowed protection mask */
 	if ((vma->vm_flags & ~calc_vm_prot_bits(asma->prot_mask, 0)) &
 	    calc_vm_prot_bits(PROT_MASK, 0)) {
@@ -401,12 +391,18 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 		goto out;
 	}
 	/*
-	 * Keep mprotect() from adding what the mask lacks. mm lets this hook
-	 * clear VM_MAYWRITE of a shared mapping because the hook maps the
-	 * region's own shmem file in place of the ashmem file (below). Without
-	 * VM_SHARED (an fd not open for writing) do_mmap() cleared it already.
+	 * Keep mprotect() and userfaultfd from adding what the mask lacks. mm
+	 * lets this hook clear VM_MAYWRITE of a shared mapping because the hook
+	 * maps the region's own shmem file in place of the ashmem file (below).
+	 * A private mapping keeps it: it is copy-on-write, its writes never
+	 * reach the region, and mm does not let a CoW mapping lose it. A shared
+	 * mapping of an fd not open for writing has neither VM_SHARED nor
+	 * VM_MAYWRITE by now.
 	 */
-	vm_flags_clear(vma, calc_vm_may_flags(~asma->prot_mask));
+	may_clear = calc_vm_may_flags(~asma->prot_mask);
+	if (!(vma->vm_flags & VM_SHARED))
+		may_clear &= ~VM_MAYWRITE;
+	vm_flags_clear(vma, may_clear);
 
 	if (!asma->file) {
 		char *name = ASHMEM_NAME_DEF;
@@ -446,6 +442,13 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 	/*
 	 * XXX - Reworked to use shmem_zero_setup() instead of
 	 * shmem_set_file while we're in staging. -jstultz
+	 *
+	 * Private mappings take the same path: they are a copy-on-write view
+	 * of the region's data, as a private mapping of a memfd is. The driver
+	 * used to make them anonymous (vm_ops = NULL with the backing file
+	 * attached: zero-filled memory); since 7.4 mm replaces a NULL vm_ops
+	 * left by a hook with operations that cannot fault, so the first access
+	 * raised SIGBUS.
 	 */
 	ret = shmem_zero_setup(vma);
 	if (ret) {
