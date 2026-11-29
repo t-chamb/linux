@@ -822,6 +822,7 @@ int mmap_prepare_validate(const struct vm_area_desc *orig_desc,
 
 int mmap_hook_validate(unsigned long orig_start, unsigned long orig_end,
 		       const vma_flags_t *orig_flags,
+		       const struct file *orig_file,
 		       const struct vm_area_struct *vma);
 
 /* vma_exec.c */
@@ -887,6 +888,7 @@ static inline int mmap_prepare_validate(const struct vm_area_desc *orig_desc,
 static inline int mmap_hook_validate(unsigned long orig_start,
 				     unsigned long orig_end,
 				     const vma_flags_t *orig_flags,
+				     const struct file *orig_file,
 				     const struct vm_area_struct *vma)
 {
 	return 0;

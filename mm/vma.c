@@ -2880,9 +2880,9 @@ static int mmap_validate_vma_flags(const vma_flags_t *flags)
 static int mmap_validate(unsigned long orig_start, unsigned long orig_end,
 			 unsigned long curr_start, unsigned long curr_end,
 			 const vma_flags_t *orig_flags,
-			 const vma_flags_t *curr_flags)
+			 const vma_flags_t *curr_flags, bool file_replaced)
 {
-	bool was_maywrite, is_maywrite;
+	bool was_maywrite, is_maywrite, driver_owned_shared;
 
 	/* Drivers cannot alter the range of the VMA. */
 	if (WARN_ON_ONCE(orig_start != curr_start || orig_end != curr_end))
@@ -2895,8 +2895,20 @@ static int mmap_validate(unsigned long orig_start, unsigned long orig_end,
 	if (WARN_ON_ONCE(!was_maywrite && is_maywrite))
 		return -EINVAL;
 
-	/* mm-managed mappings may not clear VMA_MAYWRITE_BIT. */
-	if (vma_flags_is_mm_managed(curr_flags) &&
+	/*
+	 * mm-managed mappings may not clear VMA_MAYWRITE_BIT, with one
+	 * exception: a shared mapping for which an mmap hook put a file of the
+	 * driver's own in place of the file being mapped (ashmem maps its
+	 * regions' shmem files this way and hands a region out read-only once
+	 * its protection mask has lost PROT_WRITE). The contents are then the
+	 * driver's and not those of a read/write file the user opened, and a
+	 * shared mapping is never CoW, so the anonymous reverse mapping is not
+	 * affected either.
+	 */
+	driver_owned_shared = file_replaced &&
+		vma_flags_test(orig_flags, VMA_SHARED_BIT) &&
+		vma_flags_test(curr_flags, VMA_SHARED_BIT);
+	if (vma_flags_is_mm_managed(curr_flags) && !driver_owned_shared &&
 	    WARN_ON_ONCE(was_maywrite && !is_maywrite))
 		return -EINVAL;
 
@@ -2928,7 +2940,7 @@ int mmap_prepare_validate(const struct vm_area_desc *orig_desc,
 
 	return mmap_validate(orig_desc->start, orig_desc->end,
 			     desc->start, desc->end,
-			     &orig_desc->vma_flags, &desc->vma_flags);
+			     &orig_desc->vma_flags, &desc->vma_flags, false);
 }
 
 /**
@@ -2937,12 +2949,14 @@ int mmap_prepare_validate(const struct vm_area_desc *orig_desc,
  * @orig_start: The start of the mapping prior to the mmap hook.
  * @orig_end: The end of the mapping prior to the mmap hook.
  * @orig_flags: The VMA flags set for the VMA prior to the mmap hook.
+ * @orig_file: The file that was mapped, whose mmap hook was called.
  * @vma: The VMA after the hook has been applied.
  *
  * Returns: 0 on success, otherwise an error.
  */
 int mmap_hook_validate(unsigned long orig_start, unsigned long orig_end,
 		       const vma_flags_t *orig_flags,
+		       const struct file *orig_file,
 		       const struct vm_area_struct *vma)
 {
 	const unsigned long start = vma->vm_start;
@@ -2950,7 +2964,7 @@ int mmap_hook_validate(unsigned long orig_start, unsigned long orig_end,
 	const vma_flags_t *flags = &vma->flags;
 
 	return mmap_validate(orig_start, orig_end, start, end, orig_flags,
-			     flags);
+			     flags, vma->vm_file != orig_file);
 }
 
 static int call_action_prepare(struct mmap_state *map,
