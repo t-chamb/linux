@@ -17,11 +17,11 @@
 
 #include <drm/drm_auth.h>
 #include <drm/drm_managed.h>
-#include <drm/drm_print.h>
 
 #include <linux/bug.h>
+#include <linux/delay.h>
 #include <linux/errno.h>
-#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/sched.h>
@@ -435,55 +435,42 @@ pvr_context_destroy(struct pvr_file *pvr_file, u32 handle)
 	return 0;
 }
 
-/*
- * How long to let a closed file's in-flight jobs finish, per queue, before
- * its VM mappings are torn down.
- */
-#define PVR_CONTEXT_CLOSE_DRAIN_TIMEOUT_US (500 * USEC_PER_MSEC)
+#define PVR_CONTEXT_CLOSE_TIMEOUT_MS 500
 
-/**
- * pvr_context_wait_idle() - Wait for the jobs already submitted to a killed
- * context's queues to finish.
- * @ctx: Target context, whose queues must have been killed.
- *
- * Killing the queues stops new jobs from being queued but lets the jobs
- * already submitted to the firmware run to completion. Wait for them, up to
- * %PVR_CONTEXT_CLOSE_DRAIN_TIMEOUT_US per queue, so their memory isn't
- * unmapped while the GPU still uses it.
- */
-static void pvr_context_wait_idle(struct pvr_context *ctx)
+static bool pvr_context_has_running_jobs(struct pvr_context *ctx)
 {
-	struct pvr_queue *queues[2] = {};
-	unsigned int count = 0;
+	/* A hard reset has stopped its jobs. */
+	if (atomic_read(&ctx->faulty))
+		return false;
 
 	switch (ctx->type) {
 	case DRM_PVR_CTX_TYPE_RENDER:
-		queues[count++] = ctx->queues.geometry;
-		queues[count++] = ctx->queues.fragment;
-		break;
+		return atomic_read(&ctx->queues.geometry->in_flight_job_count) ||
+		       atomic_read(&ctx->queues.fragment->in_flight_job_count);
 	case DRM_PVR_CTX_TYPE_COMPUTE:
-		queues[count++] = ctx->queues.compute;
-		break;
+		return atomic_read(&ctx->queues.compute->in_flight_job_count);
 	case DRM_PVR_CTX_TYPE_TRANSFER_FRAG:
-		queues[count++] = ctx->queues.transfer;
-		break;
+		return atomic_read(&ctx->queues.transfer->in_flight_job_count);
 	}
 
-	for (unsigned int i = 0; i < count; i++) {
-		int in_flight;
+	return false;
+}
 
-		if (!queues[i])
-			continue;
+static bool pvr_file_has_running_jobs(struct pvr_file *pvr_file)
+{
+	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
+	struct pvr_context *ctx;
+	bool running = false;
 
-		if (read_poll_timeout(atomic_read, in_flight, !in_flight,
-				      USEC_PER_MSEC,
-				      PVR_CONTEXT_CLOSE_DRAIN_TIMEOUT_US, false,
-				      &queues[i]->in_flight_job_count)) {
-			drm_dbg(from_pvr_device(ctx->pvr_dev),
-				"context %u: %d job(s) still in flight on close\n",
-				ctx->ctx_id, in_flight);
-		}
+	spin_lock(&pvr_dev->ctx_list_lock);
+	list_for_each_entry(ctx, &pvr_file->contexts, file_link) {
+		running = pvr_context_has_running_jobs(ctx);
+		if (running)
+			break;
 	}
+	spin_unlock(&pvr_dev->ctx_list_lock);
+
+	return running;
 }
 
 /**
@@ -495,12 +482,18 @@ static void pvr_context_wait_idle(struct pvr_context *ctx)
  */
 void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 {
+	unsigned long timeout;
 	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
 	struct pvr_context *ctx;
 	unsigned long handle;
 
 	xa_for_each(&pvr_file->ctx_handles, handle, ctx)
 		pvr_context_destroy(pvr_file, handle);
+
+	/* Contexts can share a VM, so wait for all of them before unmapping. */
+	timeout = jiffies + msecs_to_jiffies(PVR_CONTEXT_CLOSE_TIMEOUT_MS);
+	while (pvr_file_has_running_jobs(pvr_file) && time_before(jiffies, timeout))
+		fsleep(USEC_PER_MSEC);
 
 	spin_lock(&pvr_dev->ctx_list_lock);
 	ctx = list_first_entry(&pvr_file->contexts, struct pvr_context, file_link);
@@ -510,15 +503,6 @@ void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file)
 
 		if (pvr_context_get_if_referenced(ctx)) {
 			spin_unlock(&pvr_dev->ctx_list_lock);
-
-			/*
-			 * Still referenced: jobs submitted before the close may
-			 * still be running. Let them finish before unmapping
-			 * the memory they use, or they fault and the GPU goes
-			 * through a recovery that also resets other clients'
-			 * contexts.
-			 */
-			pvr_context_wait_idle(ctx);
 
 			pvr_vm_unmap_all(ctx->vm_ctx);
 
