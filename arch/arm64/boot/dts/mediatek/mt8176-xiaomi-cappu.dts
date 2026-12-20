@@ -7,11 +7,11 @@
  * bootloader passes it, the stock I2C device list and the registers the stock LK and
  * kernel leave behind. Layout and PMIC regulator settings follow mt8173-elm.dtsi.
  *
- * Working: all six CPUs, eMMC, USB peripheral, PMIC and DA9212, keys, pstore, charger
- * and fuel gauge, the PowerVR GX6250, and the display through mediatek-drm with panel
- * power and backlight. The BCM4356 Wi-Fi probes.
- * Not yet: IOMMU for the display path, touchscreen, Bluetooth, audio, cameras, USB
- * role switching, cpufreq and cpuidle.
+ * Working: all six CPUs with cpufreq, eMMC, USB in both roles, PMIC and DA9212, keys,
+ * pstore, charger and fuel gauge, the PowerVR GX6250, the display through mediatek-drm
+ * behind the IOMMU with panel power and backlight, the touchscreen, Wi-Fi and Bluetooth
+ * (BCM4356), the sound card, the IIO sensors, both cameras and the video codecs.
+ * Not yet: cpuidle and deep sleep.
  *
  * The stock LK boots this as an Android boot image and keeps only the first 99
  * characters of the image's command line, so the kernel needs its own
@@ -25,6 +25,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
 #include <dt-bindings/regulator/dlg,da9211-regulator.h>
 #include "mt8173.dtsi"
@@ -359,8 +360,9 @@
 
 &watchdog {
 	/*
-	 * LK leaves it disabled (a halted payload sat for many minutes without a reset).
-	 * Keep the external (PMIC) reset: a TOPRGU reset without it, tried on 2026-11-21,
+	 * LK hands it over running in its own setting (two stages of 15 s); cappu-spike.c
+	 * arms it anew at early_initcall. Keep the external (PMIC) reset: a TOPRGU reset
+	 * without it, tried on 2026-11-21,
 	 * left the board stuck with a black screen and no preloader on USB.
 	 */
 	status = "okay";
@@ -407,7 +409,14 @@
 	keep-power-in-suspend;
 	wakeup-source;
 	cap-sdio-irq;
-	cap-power-off-card;
+	/*
+	 * No cap-power-off-card: with it brcmfmac takes the chip off the bus for every
+	 * system sleep in which wake-on-WLAN is not armed ("power will be cut so remove
+	 * device, probe again in resume", brcmf_ops_sdio_suspend()), and wlan0 is gone
+	 * and back, firmware download included, under Android's Wi-Fi stack. Without it
+	 * the chip keeps its power and its interface across the sleep. The card is never
+	 * powered off at run time either way while brcmfmac is bound.
+	 */
 	non-removable;
 	mmc-pwrseq = <&sdio_pwrseq>;
 	vmmc-supply = <&sdio_fixed_3v3>;
@@ -428,14 +437,23 @@
 	};
 };
 
-/* BCM4356 Bluetooth on UART1 (stock /dev/ttyMT1), H4 with RTS/CTS */
+/*
+ * BCM4356 Bluetooth on UART1 (stock /dev/ttyMT1), H4 with RTS/CTS. hci_bcm asks for
+ * brcm/BCM4356A2.xiaomi,cappu.hcd (stock: BCM4354A2_001.003.015.0084.0268_ORC.hcd) as
+ * soon as hci0 is registered, so the file has to be in the boot image's /lib/firmware.
+ * No supplies (stock declares none) and no "lpo" clock: the chip's 32 kHz is the MT6397
+ * RTC output that Wi-Fi depends on as well, see &mmc3.
+ */
 &uart1 {
 	status = "okay";
-	/* TODO stage 2: RTS/CTS pin mux, taken from the stock uart1 pin states */
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_pins>;
 
 	bluetooth {
 		/* the Bluetooth core of the BCM4356 is a BCM4354A2 */
 		compatible = "brcm,bcm43540-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_pins>;
 		max-speed = <3000000>;
 		shutdown-gpios = <&pio 32 GPIO_ACTIVE_HIGH>;		/* stock bcm_bt_reg_on */
 		device-wakeup-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;	/* stock bcm_bt_dev_wake */
@@ -444,13 +462,43 @@
 };
 
 /*
- * USB-C, USB 2.0 only. Peripheral mode for adb/RNDIS during bring-up.
- * TODO: role switching from the TUSB320.
+ * USB-C, USB 2.0 only (stock: is-u3-otg = <0>, port-num = <1>), one port for both roles.
+ *
+ * Role switching the way the stock kernel does it (otg-mode = <1>, "iddig-eint"): the
+ * TUSB320 works the CC lines by itself and pulls its open-drain ID output low while
+ * it is attached as a source; that line is GPIO16. usb-conn-gpio turns it into the
+ * role of the mtu3 role switch and switches the charger's 5 V boost onto VBUS for as
+ * long as it is low (stock: p0-vbus-mode = <1>, "by charger ic"). No kernel driver
+ * touches the TUSB320 itself: it stays with cappu-helper, which keeps it in UFP mode,
+ * where it never attaches as a source and ID never goes low. So the port is a
+ * peripheral, exactly as before, until the helper is told to let the chip be a
+ * dual-role port for a while ("@usb-host SECONDS").
+ *
+ * This only takes effect with CONFIG_USB_MTU3_DUAL_ROLE: with USB_MTU3_GADGET the
+ * driver is a peripheral whatever dr_mode says and never creates the connector device.
+ *
+ * vbus-supply is in the connector node, not here: with it here mtu3 switches VBUS on
+ * in its probe ("default as host", ssusb_host_setup()) until the role switch has put
+ * the port back to device, at every boot.
  */
 &ssusb {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	/* as a host: no SuperSpeed port, and not the second high-speed port (not wired) */
+	mediatek,u3p-dis-msk = <0x1>;
+	mediatek,u2p-dis-msk = <0x2>;
 	vusb33-supply = <&mt6397_vusb_reg>;
 	status = "okay";
+
+	connector {
+		compatible = "gpio-usb-b-connector", "usb-b-connector";
+		type = "micro";		/* what the binding has for "an ID line and VBUS" */
+		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;	/* stock: usb-hs-id, otg-iddig */
+		vbus-supply = <&usb_otg_vbus>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_id_pins>;
+	};
 };
 
 /*
@@ -466,7 +514,8 @@
  * record of the system image (cc cc cc cc 39 29 9a e5 3d ba fe ea and twenty more
  * 0xCC, repeated) costs about 0.7 s of link retries per 1.5 kB at TERM 4, 15 ms at 1,
  * 10 ms at 0 (which the binding cannot express); ordinary data takes 0.1 ms. An
- * improvement, not a cure: see the notes.
+ * improvement, not a cure: see "a packet the tablet cannot receive" in the README of
+ * github.com/t-chamb/mipad3-mainline.
  */
 &u2port0 {
 	mediatek,eye-vrt = <4>;
@@ -714,10 +763,16 @@
 		 * while plugged in (flat battery on 2026-11-22).
 		 */
 		disable-reset;
+
+		/*
+		 * The charger's boost converter (REG01 OTG_CONFIG) is the only source of
+		 * VBUS when the port is a host. The driver stops charging while it is on.
+		 */
+		usb_otg_vbus: usb-otg-vbus { };
 	};
 };
 
-/* i2c3: cameras (no mainline driver for the MT8173 camera ISP) */
+/* i2c3: cameras, see the camera section at the end */
 
 &i2c4 {
 	status = "okay";
@@ -725,9 +780,35 @@
 	pinctrl-0 = <&i2c4_pins>;
 	clock-frequency = <400000>;
 
+	/*
+	 * Mount matrices (Documentation/devicetree/bindings/iio/mount-matrix.txt): rows of
+	 * the matrix that takes the chip's axes to the device's, x' = row 0 . (x, y, z) and
+	 * so on. The device frame is Android's: the tablet upright in portrait, its natural
+	 * orientation (panel 1536x2048, the keys below it), x to the right, y up, z out of
+	 * the screen. Both matrices are the turns the stock system applied to the chips'
+	 * registers before its sensors HAL handed the values to Android unchanged.
+	 *
+	 * Compass: stock (MIUI and LineageOS 19.1 ship the same sensors.mt8173.so, Bosch's
+	 * sensord) reads the raw HX, HY, HZ through the msensor "rawdata" file and turns
+	 * them with its axis remap entry 7 (BstSensor::sensord_cfg_init sets g_place_m = 7;
+	 * hw_remap_sensor_data and axis_remap_matrix: swap x and y, then negate all three),
+	 * that is x' = -HY, y' = -HX, z' = -HZ. The stock tree's cust_mag "direction = <6>"
+	 * only goes to an AKM daemon (ECS_IOCTL_GET_LAYOUT) that the stock system does not
+	 * run: the HAL's sensor list is Bosch's (bstSensorList) and its MagneticSensor is
+	 * never offered to Android.
+	 *
+	 * Stock calls the compass an AK09912 (CONFIG_MTK_AKM09912, cust_mag
+	 * "mediatek,akm09912"), but its driver only checks WIA1. The chip answers WIA2 =
+	 * 0x09, an AK09916, and reads 0xff where an AK09912 keeps its sensitivity
+	 * adjustment: it has no fuse ROM, and its 0.15 uT/LSB is what the stock HAL uses
+	 * for it too (a fixed scale, no ASA).
+	 */
 	magnetometer@c {
-		compatible = "asahi-kasei,ak09912";
+		compatible = "asahi-kasei,ak09916";
 		reg = <0x0c>;
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
 	};
 
 	light-sensor@10 {
@@ -735,19 +816,48 @@
 		reg = <0x10>;
 	};
 
+	/*
+	 * Three current sinks. The stock kernel names them "blue", "green" and "red"
+	 * (OUT1, OUT2, OUT3: leds-ktd2026.c gives LED n channel 2n); the stock lights HAL
+	 * drives the white notification light through "green" and nothing else, so OUT2 is
+	 * the one that is wired.
+	 */
 	led-controller@30 {
 		compatible = "kinetic,ktd2026";
 		reg = <0x30>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		/* TODO: LED channel nodes */
+
+		led@1 {
+			reg = <1>;
+			color = <LED_COLOR_ID_WHITE>;
+			function = LED_FUNCTION_STATUS;
+		};
 	};
 
-	/* stock splits this chip into gsensor@68 and gyro@69; it is one BMI160 */
+	/*
+	 * Stock splits this chip into gsensor@68 and gyro@69; it is one BMI160. Its INT1
+	 * goes to GPIO14, push-pull and active high (stock bmi160_stc configures INT1 that
+	 * way and leaves the output type at its push-pull default). Its CHIP_ID reads 0xd3,
+	 * which the mainline driver knows as a BMI120's and Bosch's stock driver as a
+	 * BMI160's ("C3"); the driver takes either, and stock calls the part a BMI160.
+	 *
+	 * Axes: stock direction 5 for both the accelerometer and the gyroscope (cust_accel
+	 * and cust_gyro). The stock drivers apply it before anything leaves the kernel
+	 * (out[map[i]] = sign[i] * raw[i], hwmsen_helper.c entry 5: sign 1, 1, -1, map 1, 0,
+	 * 2), so x' = Y, y' = X, z' = -Z. The gyroscope's rates turn with the same matrix:
+	 * it is a proper rotation (determinant 1).
+	 */
 	imu@68 {
 		compatible = "bosch,bmi160";
 		reg = <0x68>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&imu_pins>;
 		interrupts-extended = <&pio 14 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "INT1";
+		mount-matrix = "0", "1", "0",
+			       "1", "0", "0",
+			       "0", "0", "-1";
 	};
 
 	temperature-sensor@70 {
@@ -773,9 +883,8 @@
 	clock-frequency = <400000>;
 
 	/*
-	 * TODO stage 2: RT5659 codec at 0x1b (irq GPIO36, reset GPIO33, 1.8 V enable GPIO34,
-	 * LDO enable GPIO35), TFA98xx amplifiers at 0x34 and 0x37, and a machine driver for
-	 * the MT8173 AFE with this codec.
+	 * The RT5659 codec (0x1b) and the two TFA9891 amplifiers (0x34, 0x37) on this bus
+	 * are in the audio section further down.
 	 */
 
 	/*
@@ -836,6 +945,20 @@
 		};
 	};
 
+	/*
+	 * The BMI160's interrupt lines as the stock driver leaves them (its
+	 * "state_eint_as_int" and "state_gyro_eint_as_int"): inputs with pull-downs, GPIO14
+	 * for INT1 and GPIO89, the one stock calls the gyroscope's, unused.
+	 */
+	imu_pins: imu-pins {
+		pins-irq {
+			pinmux = <MT8173_PIN_14_EINT14__FUNC_GPIO14>,
+				 <MT8173_PIN_89_SRCLKENAI2__FUNC_GPIO89>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
 	/* the pad function is named SDA5/SCL5; it belongs to the controller at 0x11013000 */
 	i2c6_pins: i2c6-pins {
 		pins-bus {
@@ -856,6 +979,15 @@
 	charger_pins: charger-pins {
 		pins-irq {
 			pinmux = <MT8173_PIN_105_MSDC2_CMD__FUNC_GPIO105>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	/* ID output of the TUSB320, open drain: needs the pull-up (stock: usb_iddig) */
+	usb_id_pins: usb-id-pins {
+		pins-id {
+			pinmux = <MT8173_PIN_16_IDDIG__FUNC_GPIO16>;
 			input-enable;
 			bias-pull-up;
 		};
@@ -976,6 +1108,26 @@
 			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
 		};
 	};
+
+	/* stock uart1_cfg: all four pulled up, so RX and CTS idle while the chip is in reset */
+	uart1_pins: uart1-pins {
+		pins-bus {
+			pinmux = <MT8173_PIN_96_URXD1__FUNC_URXD1>,
+				 <MT8173_PIN_97_UTXD1__FUNC_UTXD1>,
+				 <MT8173_PIN_98_URTS1__FUNC_URTS1>,
+				 <MT8173_PIN_99_UCTS1__FUNC_UCTS1>;
+			bias-pull-up;
+		};
+	};
+
+	/* stock pcfg_bcm4356_bt_host_wake_dis_cfgs; REG_ON and DEV_WAKE are plain outputs */
+	bt_pins: bt-pins {
+		pins-host-wake {
+			pinmux = <MT8173_PIN_37_EINT16__FUNC_GPIO37>;
+			input-enable;
+			bias-disable;
+		};
+	};
 };
 
 &pwrap {
@@ -1016,7 +1168,8 @@
 
 		/*
 		 * Ranges and always-on flags are the stock ones, so no LDO voltage is forced at
-		 * probe. Ramp delays come from mt8173-elm.
+		 * probe, except on the camera rails (see VCAMA). Ramp delays come from
+		 * mt8173-elm.
 		 */
 		regulators {
 			compatible = "mediatek,mt6397-regulator";
@@ -1097,9 +1250,16 @@
 				regulator-always-on;
 			};
 
+			/*
+			 * VCAMA, VGP1, VGP2 and VGP3 feed only the two camera modules
+			 * (stock reg-vcama, -vcamd, -vcamio-p2, -vcamaf). Their voltages
+			 * are pinned to what the stock kernel programs before enabling
+			 * them, because the sensor drivers only switch them.
+			 */
 			mt6397_vcama_reg: ldo_vcama {
+				/* AVDD */
 				regulator-name = "vcama";
-				regulator-min-microvolt = <1500000>;
+				regulator-min-microvolt = <2800000>;
 				regulator-max-microvolt = <2800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
@@ -1135,23 +1295,33 @@
 			};
 
 			mt6397_vgp1_reg: ldo_vgp1 {
+				/*
+				 * DVDD; stock asks for 1.2 V and gets the lowest step,
+				 * 1.22 V. Its stock comment says the rail is really
+				 * "only for i2c#3".
+				 */
 				regulator-name = "vcamd";
 				regulator-min-microvolt = <1220000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-max-microvolt = <1220000>;
 				regulator-enable-ramp-delay = <240>;
 			};
 
 			mt6397_vgp2_reg: ldo_vgp2 {
+				/*
+				 * DOVDD on "p2" boards such as this one. The PMIC comes
+				 * up with 2.8 V selected.
+				 */
 				regulator-name = "vcamio";
-				regulator-min-microvolt = <1000000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
 
 			mt6397_vgp3_reg: ldo_vgp3 {
+				/* AFVDD, rear module only */
 				regulator-name = "vcamaf";
-				regulator-min-microvolt = <1200000>;
-				regulator-max-microvolt = <3300000>;
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
 				regulator-enable-ramp-delay = <218>;
 			};
 
@@ -1440,6 +1610,218 @@
 			panel_in: endpoint {
 				remote-endpoint = <&dsi0_out>;
 			};
+		};
+	};
+};
+
+/*
+ * Audio. Wiring as in the stock tree (xiaomi8176_tb_c9_n.dts: rt5659@1b, tfa98xx@34/@37,
+ * audio_pins_default) and the stock machine driver (mt8173_evb.c):
+ *   SoC I2S1 out, with its MCK (12.288 MHz at 48 kHz) -> RT5659 AIF1   playback
+ *   SoC I2S2 in                                       <- RT5659 AIF2   capture
+ *   RT5659 AIF3 (the codec drives the clocks)         -> two TFA9891 amplifiers
+ * The codec's rails stay with the always-on regulators above (codec_1v8, codec_ldo):
+ * without them the unpowered codec holds this bus low, the USB-C controller's included.
+ */
+/ {
+	sound {
+		compatible = "xiaomi,cappu-sound";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&rt5659>;
+		/* left, right: "left" is 0x34 in the stock amplifier firmware container */
+		mediatek,speaker-amps = <&tfa9891_left &tfa9891_right>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_i2s_pins>;
+	};
+};
+
+&i2c6 {
+	rt5659: audio-codec@1b {
+		compatible = "realtek,rt5659";
+		reg = <0x1b>;
+		#sound-dai-cells = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&codec_pins>;
+		/* the codec's GPIO1 as interrupt output: jack detection through its JD3 */
+		interrupts-extended = <&pio 36 IRQ_TYPE_EDGE_BOTH>;
+		realtek,jd-src = <1>;
+		/*
+		 * The driver looks for "reset-gpios" (its binding says realtek,reset-gpios)
+		 * and drives it to the asserted level to run the chip: high, as the stock
+		 * driver does with its rst-gpio.
+		 */
+		reset-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
+	};
+
+	tfa9891_left: audio-codec@34 {
+		compatible = "nxp,tfa9891";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+	};
+
+	tfa9891_right: audio-codec@37 {
+		compatible = "nxp,tfa9891";
+		reg = <0x37>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&pio {
+	audio_i2s_pins: audio-i2s-pins {
+		pins-i2s1 {
+			pinmux = <MT8173_PIN_128_I2S0_LRCK__FUNC_I2S1_WS>,
+				 <MT8173_PIN_129_I2S0_BCK__FUNC_I2S1_BCK>,
+				 <MT8173_PIN_130_I2S0_MCK__FUNC_I2S1_MCK>,
+				 <MT8173_PIN_131_I2S0_DATA0__FUNC_I2S1_DO_1>;
+			bias-disable;
+		};
+
+		pins-i2s2 {
+			pinmux = <MT8173_PIN_6_EINT6__FUNC_I2S2_BCK>,
+				 <MT8173_PIN_7_EINT7__FUNC_I2S2_DI_1>,
+				 <MT8173_PIN_12_EINT12__FUNC_I2S2_WS>;
+			bias-disable;
+		};
+	};
+
+	codec_pins: codec-pins {
+		pins-reset {
+			pinmux = <MT8173_PIN_33_DAICLK__FUNC_GPIO33>;
+			bias-disable;
+		};
+
+		pins-irq {
+			pinmux = <MT8173_PIN_36_DAISYNC__FUNC_GPIO36>;
+			input-enable;
+			bias-disable;
+		};
+	};
+};
+
+/*
+ * Cameras, as in the stock tree (xiaomi8176_tb_c9_n.dts kd_camera_hw1/2, mt_cam.c):
+ *   rear  S5K3L8, i2c3 0x2d, CSI0 4 lanes, MCLK1 (CMMCLK)  -> seninf mux 3 -> camsv0
+ *   front S5K5E8, i2c3 0x10, CSI1 2 lanes, MCLK2 (CM2MCLK) -> seninf mux 4 -> camsv1
+ * Both modules hang off the same four PMIC rails. SDA3/SCL3 read low while those are
+ * off (stock), so the bus pull-ups most likely hang off one of them as well.
+ */
+&i2c3 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	camera@10 {
+		compatible = "samsung,s5k5e8";
+		reg = <0x10>;
+		clocks = <&seninf 1>;
+		assigned-clocks = <&seninf 1>;
+		assigned-clock-rates = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&front_camera_pins>;
+		reset-gpios = <&pio6397 15 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio6397 20 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
+		orientation = <0>;
+		/* stock getSensorOrientation: Android SENSOR_ORIENTATION 270 */
+		rotation = <90>;
+
+		port {
+			front_camera_out: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <418000000>;
+				remote-endpoint = <&seninf_csi1_in>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k3l8";
+		reg = <0x2d>;
+		clocks = <&seninf 0>;
+		assigned-clocks = <&seninf 0>;
+		assigned-clock-rates = <24000000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rear_camera_pins>;
+		reset-gpios = <&pio 15 GPIO_ACTIVE_LOW>;
+		afvdd-supply = <&mt6397_vgp3_reg>;
+		vdda-supply = <&mt6397_vcama_reg>;
+		vddio-supply = <&mt6397_vgp2_reg>;
+		vddd-supply = <&mt6397_vgp1_reg>;
+		orientation = <1>;
+		/* stock getSensorOrientation: Android SENSOR_ORIENTATION 90 */
+		rotation = <270>;
+
+		port {
+			rear_camera_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <562000000>;
+				remote-endpoint = <&seninf_csi0_in>;
+			};
+		};
+	};
+};
+
+&csi0_phy {
+	status = "okay";
+};
+
+&csi1_phy {
+	status = "okay";
+};
+
+/* unused, but seninf takes all three PHYs */
+&csi2_phy {
+	status = "okay";
+};
+
+&seninf {
+	status = "okay";
+};
+
+&seninf_csi0 {
+	seninf_csi0_in: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&rear_camera_out>;
+	};
+};
+
+&seninf_csi1 {
+	seninf_csi1_in: endpoint {
+		data-lanes = <1 2>;
+		remote-endpoint = <&front_camera_out>;
+	};
+};
+
+&camsv0 {
+	status = "okay";
+};
+
+&camsv1 {
+	status = "okay";
+};
+
+&pio {
+	/*
+	 * The CM2MCLK pad has 4/8/12/16 mA steps only; stock asks for 6 mA, so it gets
+	 * the next step up.
+	 */
+	front_camera_pins: front-camera-pins {
+		pins-mclk {
+			pinmux = <MT8173_PIN_39_CM2MCLK__FUNC_CM2MCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+		};
+	};
+
+	rear_camera_pins: rear-camera-pins {
+		pins-mclk {
+			pinmux = <MT8173_PIN_41_CMMCLK__FUNC_CMMCLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+		};
+
+		pins-reset {
+			pinmux = <MT8173_PIN_15_EINT15__FUNC_GPIO15>;
+			output-low;
 		};
 	};
 };
