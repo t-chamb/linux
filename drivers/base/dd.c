@@ -705,7 +705,7 @@ re_probe:
 	}
 
 	ret = call_driver_probe(dev, drv);
-	{
+	if (IS_ENABLED(CONFIG_ARCH_MEDIATEK)) {
 		extern void cappu_mm_check(const char *what);
 		char what[96];
 

@@ -1430,7 +1430,7 @@ int __init_or_module do_one_initcall(initcall_t fn)
 
 	do_trace_initcall_start(fn);
 	ret = fn();
-	{
+	if (IS_ENABLED(CONFIG_ARCH_MEDIATEK)) {
 		extern void cappu_mm_check(const char *what);
 		char what[96];
 
