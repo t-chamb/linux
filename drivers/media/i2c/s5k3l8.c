@@ -2,7 +2,9 @@
 /*
  * Samsung S5K3L8 13 MP image sensor driver
  *
- * Register tables are the stock values of the MediaTek GPL sensor driver.
+ * Based on s5k3m5.c, Copyright (c) 2025 Linaro Ltd.
+ * Register tables are the stock values of MediaTek's GPL sensor driver
+ * (s5k3l8mipiraw).
  */
 
 #include <linux/clk.h>
@@ -83,7 +85,7 @@
 #define S5K3L8_ACTIVE_TOP		8
 #define S5K3L8_ACTIVE_WIDTH		4208
 #define S5K3L8_ACTIVE_HEIGHT		3120
-/* UNKNOWN: pixel array size; no stock table addresses beyond 4215,3127 */
+/* Pixel array size is a guess: no stock table addresses beyond 4215,3127 */
 #define S5K3L8_NATIVE_WIDTH		4216
 #define S5K3L8_NATIVE_HEIGHT		3128
 
@@ -1241,7 +1243,7 @@ static int s5k3l8_init_state(struct v4l2_subdev *sd,
 
 /*
  * Stock powers the sensor and writes the init table, which ends in standby,
- * before the receiver is set up and calibrated (SPEC 4.3-4.5).
+ * before the receiver is set up and calibrated.
  */
 static int s5k3l8_pre_streamon(struct v4l2_subdev *sd, u32 flags)
 {
@@ -1423,7 +1425,7 @@ static int s5k3l8_detect(struct s5k3l8 *s5k3l8)
 
 	ret = s5k3l8_identify_sensor(s5k3l8);
 	if (ret && ret != -ENODEV) {
-		/* UNKNOWN which order the sensor needs; retry the stock one */
+		/* Which order the sensor needs is unknown; retry the stock one */
 		s5k3l8_power_off(s5k3l8->dev);
 		s5k3l8->reset_before_mclk = true;
 
