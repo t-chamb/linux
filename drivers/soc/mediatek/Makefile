@@ -10,4 +10,5 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
 obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
 obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+obj-$(CONFIG_MTK_SPM_SUSPEND) += mtk-spm-suspend.o
 obj-$(CONFIG_ARCH_MEDIATEK) += cappu-spike.o
