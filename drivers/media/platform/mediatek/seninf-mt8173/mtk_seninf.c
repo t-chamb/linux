@@ -52,12 +52,12 @@ enum mtk_seninf_pad {
 	MTK_SENINF_NUM_PADS,
 };
 
-/* Stock settle time for both sensors of the board, in ns (spec 4.5) */
+/* Stock settle time for both sensors of the board, in ns */
 #define MTK_SENINF_SETTLE_NS		85
 
 /* Stock divider limit (HalSensor::setTgPhase) */
 #define MTK_SENINF_MCLK_MAX_DIV		16
-/* 24 MHz from the 48 MHz camtg parent (spec 4.2) */
+/* 24 MHz from the 48 MHz camtg parent */
 #define MTK_SENINF_MCLK_DEFAULT_DIV	2
 
 /* Even widths: a mux in two-pixel mode carries pixel pairs */
@@ -87,9 +87,9 @@ struct mtk_seninf_csi_info {
 };
 
 /*
- * Settle factors 400/346 are the stock per-port scales (spec 3.2). Stock
- * skips the calibration software control (CON38 bit 0, CON3C) on CSI1
- * (spec gap 17); keep that.
+ * Settle factors 400/346 are the stock per-port scales. Stock skips the
+ * calibration software control (CON38 bit 0, CON3C) on CSI1, for a reason
+ * that is not known; keep that.
  */
 static const struct mtk_seninf_csi_info mtk_seninf_csi_info[MTK_SENINF_NUM_CSI] = {
 	{ .max_lanes = 4, .settle_factor = 400, .cal_sw_ctrl = true },
@@ -304,7 +304,7 @@ static int mtk_seninf_csi_start(struct mtk_seninf *seninf, unsigned int port)
 
 	/*
 	 * Stock selects the NCSI2 source before the receiver comes up and
-	 * again after the calibration (hal-sequence notes 4.4, steps 9-10).
+	 * again after the calibration.
 	 */
 	mtk_seninf_set_ctrl(seninf, port);
 
@@ -395,8 +395,8 @@ static void mtk_seninf_mux_route(struct mtk_seninf *seninf, unsigned int mux,
 	u32 val;
 
 	/*
-	 * Whether SENINFn_CTRL also qualifies mux n is unknown (spec gap 10.6);
-	 * the spec programs SENINF3_CTRL for mux3 as a precaution (spec 4.6).
+	 * Whether SENINFn_CTRL also qualifies mux n is unknown; SENINF3_CTRL
+	 * is programmed for mux3 as a precaution.
 	 * SENINF4 has no CSI-2 receiver and stock never selects NCSI2 on it,
 	 * so SENINF4_CTRL is left alone for mux4.
 	 */
@@ -751,7 +751,7 @@ static int mtk_seninf_enable_streams(struct v4l2_subdev *sd,
 		/*
 		 * Stock powers the sensor and writes its init table, leaving
 		 * it in standby, before the receiver and its offset
-		 * calibration come up (spec 4.3-4.5).
+		 * calibration come up.
 		 */
 		ret = v4l2_subdev_call(source, video, pre_streamon,
 				       V4L2_SUBDEV_PRE_STREAMON_FL_MANUAL_LP);
@@ -1202,7 +1202,7 @@ static int mtk_seninf_parse_endpoints(struct mtk_seninf *seninf)
  *
  * MCLKn uses the TG registers of SENINFn: rate = camtg / (CLKCNT + 1).
  * prepare sets PCEN and the divider, enable sets the output enable (bit 29).
- * Which of the two gates the pad is unknown (spec gap 10); both are set.
+ * Which of the two gates the pad is unknown; both are set.
  */
 
 static unsigned int mtk_seninf_mclk_calc_div(unsigned long parent_rate,
