@@ -657,6 +657,10 @@ static int vdec_h264_gather_slices(struct vdec_h264_inst *inst,
  * header) the slices are not decoded. After a resolution change the rest of
  * the buffer is left alone, as the caller passes it again once the new frame
  * buffers are there. A second picture in the buffer is dropped.
+ *
+ * Ryan Brue's tree for the Fire HD 10 (suez) handled access units on this
+ * firmware first, and in this way: "media: mediatek: vcodec: Decode H.264
+ * access units on MT8173" in github.com/ryanabx/linux.
  */
 static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			    struct vdec_fb *fb, bool *res_chg)
