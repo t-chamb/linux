@@ -2,6 +2,10 @@
 /*
  * Samsung S5K5E8 5 Mpixel image sensor driver
  *
+ * Based on s5k3m5.c, Copyright (c) 2025 Linaro Ltd.
+ * Register tables are the stock values of MediaTek's GPL sensor driver
+ * (s5k5e8yxmipiraw).
+ *
  * The register map is close to MIPI CCS, with 8-bit registers on a 16-bit
  * address. Wider values are split over consecutive registers, MSB first.
  */
@@ -791,7 +795,7 @@ static int s5k5e8_init_state(struct v4l2_subdev *sd,
 
 /*
  * Stock powers the sensor and writes the init table, which leaves it in
- * standby, before the receiver is set up and calibrated (SPEC 4.3-4.5).
+ * standby, before the receiver is set up and calibrated.
  */
 static int s5k5e8_pre_streamon(struct v4l2_subdev *sd, u32 flags)
 {
