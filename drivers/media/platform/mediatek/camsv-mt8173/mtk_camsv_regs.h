@@ -74,13 +74,13 @@
 #define CAMSV_TG_SEN_MODE			0x410
 #define CAMSV_TG_SEN_MODE_CMOS_EN		BIT(0)
 #define CAMSV_TG_SEN_MODE_DBL_DATA_BUS		BIT(1)
-/* Set by stock together with CMOS_EN; meaning unknown (SPEC 10.3) */
+/* Set by stock together with CMOS_EN; meaning unknown */
 #define CAMSV_TG_SEN_MODE_STOCK_BIT2		BIT(2)
 
 #define CAMSV_TG_VF_CON				0x414
 #define CAMSV_TG_VF_CON_VFDATA_EN		BIT(0)
 #define CAMSV_TG_VF_CON_SINGLE_MODE		BIT(1)
-/* Set by stock in view-finder mode; meaning unknown (SPEC 10.3) */
+/* Set by stock in view-finder mode; meaning unknown */
 #define CAMSV_TG_VF_CON_STOCK_BIT12		BIT(12)
 
 #define CAMSV_TG_SEN_GRAB_PXL			0x418

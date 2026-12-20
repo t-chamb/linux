@@ -263,7 +263,7 @@ static void camsv_hw_reset(struct mtk_camsv *cam)
 	int ret;
 
 	/*
-	 * Stock order (SPEC 4.1): IMGO reset trigger, release, unit reset,
+	 * Stock order: IMGO reset trigger, release, unit reset,
 	 * release. Stock means to wait for IMGO_RST_ST but its poll is a
 	 * no-op; wait for it here, bounded.
 	 */
@@ -314,9 +314,9 @@ static void camsv_hw_configure(struct mtk_camsv *cam, bool two_pixel)
 	camsv_hw_claim(cam);
 
 	/*
-	 * SPEC 4.7, in stock order, with the PAK_SEL (unpacked) module set.
+	 * In stock order, with the PAK_SEL (unpacked) module set.
 	 * Two-pixel mode changes PAK DBL_MODE, the FMT_SEL bus size and
-	 * TG DBL_DATA_BUS (SPEC 4.9), nothing else.
+	 * TG DBL_DATA_BUS, nothing else.
 	 */
 	camsv_write(cam, CAMSV_INT_EN, CAMSV_INT_ENABLED);
 	camsv_update(cam, CAMSV_TG_VF_CON, CAMSV_TG_VF_CON_SINGLE_MODE, 0);
@@ -344,7 +344,7 @@ static void camsv_hw_configure(struct mtk_camsv *cam, bool two_pixel)
 		     two_pixel ? CAMSV_TG_SEN_MODE_DBL_DATA_BUS : 0);
 	camsv_update(cam, CAMSV_TG_SEN_MODE, 0, CAMSV_TG_SEN_MODE_CMOS_EN);
 	camsv_update(cam, CAMSV_TG_SEN_MODE, 0, CAMSV_TG_SEN_MODE_STOCK_BIT2);
-	/* Pixels as stock; if two-pixel frames are bad, try width / 2 */
+	/* Pixels as stock, in two-pixel mode too */
 	camsv_write(cam, CAMSV_TG_SEN_GRAB_PXL,
 		    FIELD_PREP(CAMSV_TG_SEN_GRAB_PXL_S, 0) |
 		    FIELD_PREP(CAMSV_TG_SEN_GRAB_PXL_E, width));
@@ -361,7 +361,7 @@ static void camsv_hw_configure(struct mtk_camsv *cam, bool two_pixel)
 				   width * fmt->bytes_per_pixel - 1));
 	camsv_dma_write(cam, CAMSV_IMGO_YSIZE,
 			FIELD_PREP(CAMSV_IMGO_YSIZE_MASK, height - 1));
-	/* Stock bus size; if two-pixel frames are bad, try 3 + BUS_SIZE_EN */
+	/* Stock bus size, in two-pixel mode too */
 	camsv_dma_write(cam, CAMSV_IMGO_STRIDE,
 			FIELD_PREP(CAMSV_IMGO_STRIDE_STRIDE, bpl) |
 			FIELD_PREP(CAMSV_IMGO_STRIDE_BUS_SIZE,
@@ -374,14 +374,14 @@ static void camsv_hw_configure(struct mtk_camsv *cam, bool two_pixel)
 	 * The DMA drops every frame once FBC_CNT reaches FB_NUM, with FBC_EN
 	 * clear too: FB_NUM 0 (reset) drops them all. One buffer credit, given
 	 * back at each PASS1_DON: the driver retargets the DMA at each SOF and
-	 * holds the last buffer when no other is queued (SPEC 5.1). Stock
+	 * holds the last buffer when no other is queued. Stock
 	 * order: FB_NUM, then FBC_EN.
 	 */
 	camsv_write(cam, CAMSV_IMGO_FBC, FIELD_PREP(CAMSV_IMGO_FBC_FB_NUM, 1));
 	camsv_update(cam, CAMSV_IMGO_FBC, 0, CAMSV_IMGO_FBC_FBC_EN);
 }
 
-/* RCNT_INC does not clear itself on CAMSV: pulse it (SPEC KC16) */
+/* RCNT_INC does not clear itself on CAMSV: pulse it */
 static void camsv_fbc_return(struct mtk_camsv *cam)
 {
 	camsv_update(cam, CAMSV_IMGO_FBC, 0, CAMSV_IMGO_FBC_RCNT_INC);
@@ -418,8 +418,8 @@ static void camsv_print_stats(struct mtk_camsv *cam)
  * Interrupt
  *
  * IMGO_BASE_ADDR is double-buffered: the hardware latches it at SOF, so the
- * address written while frame N is captured is used for frame N + 1
- * (SPEC 5.1). At SOF the latched buffer becomes cur and the next queued one
+ * address written while frame N is captured is used for frame N + 1.
+ * At SOF the latched buffer becomes cur and the next queued one
  * is programmed; with nothing queued the latched buffer stays programmed and
  * its frame is dropped at PASS1_DON. The DMA therefore only ever targets
  * buffers owned by the driver.
@@ -527,7 +527,7 @@ static irqreturn_t camsv_irq(int irq, void *data)
 	u64 ts = ktime_get_ns();
 	u32 status;
 
-	/* Read-to-clear (SPEC 3.4, inferred: stock never writes it back) */
+	/* Read-to-clear (inferred: stock never writes it back) */
 	status = camsv_read(cam, CAMSV_INT_STATUS);
 	if (!(status & CAMSV_INT_HANDLED))
 		return IRQ_NONE;
@@ -770,7 +770,7 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 		cam->irq_burst = 0;
 		cam->irq_last_ns = 0;
 		memset(&cam->stats, 0, sizeof(cam->stats));
-		/* Written directly while VF is off (SPEC 4.8 step 1) */
+		/* Written directly while VF is off */
 		camsv_dma_write(cam, CAMSV_IMGO_BASE_ADDR, buf->addr);
 		cam->streaming = true;
 	}
@@ -789,7 +789,7 @@ static int camsv_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 	cam->source_pad = remote;
 
-	/* SPEC 4.8: clear stale status, then start the TG */
+	/* Clear stale status, then start the TG */
 	camsv_read(cam, CAMSV_INT_STATUS);
 	enable_irq(cam->irq);
 	camsv_update(cam, CAMSV_TG_VF_CON, 0, CAMSV_TG_VF_CON_VFDATA_EN);
@@ -816,7 +816,7 @@ static void camsv_stop_streaming(struct vb2_queue *q)
 	struct camsv_stats *s = &cam->stats;
 	bool errors;
 
-	/* Let the frame in flight end before the TG stops (SPEC 4.12) */
+	/* Let the frame in flight end before the TG stops */
 	reinit_completion(&cam->frame_done);
 	spin_lock_irq(&cam->irqlock);
 	cam->stopping = true;
@@ -882,7 +882,7 @@ static void camsv_try_pix(struct v4l2_pix_format_mplane *pix,
 	pix->num_planes = 1;
 
 	/*
-	 * Even width keeps the line a multiple of 4 bytes (SPEC 4.7). That is
+	 * Even width keeps the line a multiple of 4 bytes. That is
 	 * also all two-pixel mode needs: pixel pairs, and a line of whole
 	 * 32-bit words (stock _query_pix_mode_constraint).
 	 */
@@ -1272,7 +1272,7 @@ static void __iomem *camsv_map(struct platform_device *pdev, const char *name,
 
 	/*
 	 * Not claimed: camsv1's "dma" window lies inside camsv0's "camsv"
-	 * window (SPEC 2), so the two nodes describe overlapping ranges.
+	 * window, so the two nodes describe overlapping ranges.
 	 */
 	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
 	       IOMEM_ERR_PTR(-ENOMEM);
