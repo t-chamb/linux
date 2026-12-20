@@ -698,7 +698,7 @@ static int scpsys_modem_sec_power_on(bool on)
 
 /* cappu bring-up: report the step after which the display state changes */
 extern void cappu_mm_check(const char *what);
-#define CAPPU_STEP(step) do { char _w[64]; snprintf(_w, sizeof(_w), "%s power_on step %s", genpd->name, step); cappu_mm_check(_w); } while (0)
+#define CAPPU_STEP(step) do { char _w[64]; snprintf(_w, sizeof(_w), "%s power_on step %s", genpd->name, step); if (IS_ENABLED(CONFIG_ARCH_MEDIATEK)) cappu_mm_check(_w); } while (0)
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
