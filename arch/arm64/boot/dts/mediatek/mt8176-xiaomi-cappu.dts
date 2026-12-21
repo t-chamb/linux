@@ -1825,3 +1825,30 @@
 		};
 	};
 };
+
+/*
+ * Suspend-to-RAM. The firmware is PSCI 0.1 and has no SYSTEM_SUSPEND, so the kernel
+ * drives the SPM itself (drivers/soc/mediatek/mtk-spm-suspend.c): the CPUs keep their
+ * power and wait in WFI, DRAM goes into self-refresh, the 26 MHz clock is gated and
+ * VCORE drops. The driver sets ACINACTM for both clusters in MCUCFG around the WFI and
+ * clears three hold bits in the MT6397 for the time of the sleep.
+ */
+&{/soc} {
+	mcucfg: syscon@10200000 {
+		compatible = "mediatek,mt8173-mcucfg", "syscon";
+		reg = <0 0x10200000 0 0x1000>;
+	};
+};
+
+&scpsys {
+	spm_suspend: spm-suspend {
+		compatible = "mediatek,mt8176-spm-suspend";
+		interrupts = <GIC_SPI 155 IRQ_TYPE_LEVEL_LOW>;
+		mediatek,mcucfg = <&mcucfg>;
+		mediatek,pmic = <&pmic>;
+		clocks = <&topckgen CLK_TOP_SCP_SEL>,
+			 <&topckgen CLK_TOP_SYSPLL1_D2>,
+			 <&clk26m>;
+		clock-names = "scp_sel", "syspll1_d2", "clk26m";
+	};
+};
