@@ -280,7 +280,13 @@ early_initcall(cappu_spike_mm_trace);
  * recovery" (rtc_mark_recovery, bits 5:4 = 01), and that LK clears when it acts on them.
  * With one of them set, a reboot, panic, watchdog reset or long-press reset all end
  * there: in fastboot, where a host can flash the next image or run "fastboot reboot" for
- * LineageOS, or in the recovery slot, which is where this kernel itself is booted from.
+ * LineageOS, or in the recovery slot. With neither, LK starts the boot slot.
+ *
+ * One slot holds the boot menu and the other LineageOS 19.1, and that can be either way
+ * round, so the places an exit names are fastboot, the menu and 19.1, and the slot each
+ * of the last two is in comes from how LK started the menu: the boot mode it passes in
+ * /chosen/atag,boot. A kernel the menu starts with kexec gets the same device tree and
+ * so the same answer.
  */
 #define CAPPU_RTC_BBPU			0xe000
 #define CAPPU_RTC_BBPU_CBUSY		BIT(6)
@@ -290,20 +296,46 @@ early_initcall(cappu_spike_mm_trace);
 #define CAPPU_RTC_PDN1_FAST_BOOT	BIT(13)
 #define CAPPU_RTC_WRTGR			0xe03c
 
-enum cappu_exit { CAPPU_EXIT_NORMAL, CAPPU_EXIT_FASTBOOT, CAPPU_EXIT_RECOVERY };
-static const char *const cappu_exit_names[] = { "normal", "fastboot", "recovery" };
+enum cappu_exit { CAPPU_EXIT_LINEAGE19, CAPPU_EXIT_FASTBOOT, CAPPU_EXIT_MENU };
+static const char *const cappu_exit_names[] = { "lineage19", "fastboot", "menu" };
+/* The names from when the menu was always in the recovery slot: the same places. */
+static const char *const cappu_exit_old_names[] = { "normal", "fastboot", "recovery" };
 
 /*
- * cappu_spike.exit: fastboot (the default, set once the PMIC is there), recovery or
- * normal. A system that is meant to be used rather than tested writes "recovery" when
- * it is up, so that a restart or a panic brings it back instead of leaving the tablet
- * at the fastboot screen; a failure before that still ends in fastboot and cannot
- * loop. "normal" is the boot partition (LineageOS 19.1); "reboot recovery" picks it
- * for one restart. cappu_spike.fastboot is the same switch as a boolean.
+ * cappu_spike.exit: fastboot (the default, set once the PMIC is there), menu or
+ * lineage19. A system that is meant to be used rather than tested writes "menu" when
+ * it is up, so that a restart or a panic brings the menu back instead of leaving the
+ * tablet at the fastboot screen; a failure before that still ends in fastboot and
+ * cannot loop. "reboot recovery" picks lineage19 for one restart.
+ * cappu_spike.fastboot is the same switch as a boolean (off is lineage19).
  */
 static struct regmap *cappu_rtc_regmap;
 static enum cappu_exit cappu_exit = CAPPU_EXIT_FASTBOOT;
 static bool cappu_fastboot = true;
+static bool cappu_menu_in_boot;
+
+#define CAPPU_ATAG_BOOT_RECOVERY	2	/* LK's RECOVERY_BOOT */
+
+/*
+ * LK's boot mode, the third word of atag,boot ({size 3, tag 0x41000802, mode}, in LK's
+ * little-endian byte order): RECOVERY when it loaded the recovery slot (the volume up
+ * key, the RTC flag or the misc partition's "boot-recovery"); NORMAL, KPOC, ALARM and
+ * the other modes that start a kernel load the boot slot.
+ */
+static void __init cappu_menu_slot_find(void)
+{
+	const __le32 *tag;
+	int len = 0;
+
+	tag = of_get_property(of_chosen, "atag,boot", &len);
+	if (!tag || len < 3 * sizeof(*tag)) {
+		pr_warn("cappu-spike: no atag,boot, taking the menu to be in the recovery slot\n");
+		return;
+	}
+	cappu_menu_in_boot = le32_to_cpu(tag[2]) != CAPPU_ATAG_BOOT_RECOVERY;
+	pr_info("cappu-spike: LK started the menu in boot mode %u: the menu is in the %s slot\n",
+		le32_to_cpu(tag[2]), cappu_menu_in_boot ? "boot" : "recovery");
+}
 
 static int cappu_exit_write(enum cappu_exit mode)
 {
@@ -314,7 +346,7 @@ static int cappu_exit_write(enum cappu_exit mode)
 	val = before & ~(CAPPU_RTC_PDN1_FAST_BOOT | CAPPU_RTC_PDN1_RECOVERY_MASK);
 	if (mode == CAPPU_EXIT_FASTBOOT)
 		val |= CAPPU_RTC_PDN1_FAST_BOOT;
-	else if (mode == CAPPU_EXIT_RECOVERY)
+	else if ((mode == CAPPU_EXIT_MENU) != cappu_menu_in_boot)
 		val |= CAPPU_RTC_PDN1_RECOVERY;
 	if (!ret)
 		ret = regmap_write(cappu_rtc_regmap, CAPPU_RTC_PDN1, val);
@@ -347,6 +379,8 @@ static int cappu_exit_set(const char *val, const struct kernel_param *kp)
 {
 	int mode = sysfs_match_string(cappu_exit_names, val);
 
+	if (mode < 0)
+		mode = sysfs_match_string(cappu_exit_old_names, val);
 	return mode < 0 ? mode : cappu_exit_apply(mode);
 }
 
@@ -366,7 +400,7 @@ static int cappu_fastboot_set(const char *val, const struct kernel_param *kp)
 	bool on;
 	int ret = kstrtobool(val, &on);
 
-	return ret ? ret : cappu_exit_apply(on ? CAPPU_EXIT_FASTBOOT : CAPPU_EXIT_NORMAL);
+	return ret ? ret : cappu_exit_apply(on ? CAPPU_EXIT_FASTBOOT : CAPPU_EXIT_LINEAGE19);
 }
 
 static const struct kernel_param_ops cappu_fastboot_ops = {
@@ -377,9 +411,8 @@ module_param_cb(fastboot, &cappu_fastboot_ops, &cappu_fastboot, 0644);
 
 /*
  * Two restarts mean a place whatever the standing choice is: "reboot bootloader" is
- * fastboot, and "reboot recovery" is the system on the boot partition. Seen from
- * there this kernel is what its own "restart to recovery" starts, so the same entry
- * of the power menu leads from either system to the other.
+ * fastboot, and "reboot recovery" is LineageOS 19.1, so that the power menu's "restart
+ * to recovery" leads from a system the menu started to 19.1.
  */
 static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, void *cmd)
 {
@@ -397,7 +430,7 @@ static int cappu_reboot_notify(struct notifier_block *nb, unsigned long code, vo
 	if (!strcmp(cmd, "bootloader"))
 		cappu_exit_write(CAPPU_EXIT_FASTBOOT);
 	else if (!strcmp(cmd, "recovery"))
-		cappu_exit_write(CAPPU_EXIT_NORMAL);
+		cappu_exit_write(CAPPU_EXIT_LINEAGE19);
 	return NOTIFY_DONE;
 }
 
@@ -486,9 +519,9 @@ static int __init cappu_spike_fastboot_flag(void)
 	}
 
 	/* the PMIC is never unbound on this board: keep its regmap for the parameter */
+	cappu_menu_slot_find();
 	cappu_rtc_regmap = chip->regmap;
-	if (cappu_exit != CAPPU_EXIT_NORMAL)
-		cappu_exit_write(cappu_exit);
+	cappu_exit_write(cappu_exit);
 	register_reboot_notifier(&cappu_reboot_nb);
 	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_DEFAULT,
 				 cappu_power_off, NULL);
