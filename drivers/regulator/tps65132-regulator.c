@@ -147,12 +147,50 @@ static int tps65132_regulator_is_enabled(struct regulator_dev *rdev)
 	return 1;
 }
 
+/*
+ * True while every output we know of is held off by its enable input. The chip
+ * is then shut down and does not answer on the bus. That is how a kernel
+ * started by kexec finds it, after the previous kernel turned the panel off;
+ * a bootloader that drives the panel leaves it on. An output without an enable
+ * GPIO keeps the chip on; one not parsed yet (NULL) is not known.
+ */
+static bool tps65132_chip_shut_down(struct tps65132_regulator *tps)
+{
+	int id;
+
+	for (id = 0; id < TPS65132_MAX_REGULATORS; id++) {
+		struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[id];
+
+		if (IS_ERR(rpdata->en_gpiod) || rpdata->ena_gpio_state)
+			return false;
+	}
+	return true;
+}
+
+static int tps65132_regulator_get_voltage_sel(struct regulator_dev *rdev)
+{
+	struct tps65132_regulator *tps = rdev_get_drvdata(rdev);
+	struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[rdev_get_id(rdev)];
+
+	if (!tps65132_chip_shut_down(tps))
+		return regulator_get_voltage_sel_regmap(rdev);
+
+	/* The voltage enable() will write; unknown means use the constraints. */
+	return rpdata->vsel >= 0 ? rpdata->vsel : -ENOTRECOVERABLE;
+}
+
 static int tps65132_regulator_set_voltage_sel(struct regulator_dev *rdev,
 					      unsigned int sel)
 {
 	struct tps65132_regulator *tps = rdev_get_drvdata(rdev);
 	struct tps65132_reg_pdata *rpdata = &tps->reg_pdata[rdev_get_id(rdev)];
 	int ret;
+
+	/* Nothing to write to; enable() writes it after the enable edge. */
+	if (tps65132_chip_shut_down(tps)) {
+		rpdata->vsel = sel;
+		return 0;
+	}
 
 	ret = regulator_set_voltage_sel_regmap(rdev, sel);
 	if (!ret)
@@ -167,7 +205,7 @@ static const struct regulator_ops tps65132_regulator_ops = {
 	.is_enabled = tps65132_regulator_is_enabled,
 	.list_voltage = regulator_list_voltage_linear,
 	.map_voltage = regulator_map_voltage_linear,
-	.get_voltage_sel = regulator_get_voltage_sel_regmap,
+	.get_voltage_sel = tps65132_regulator_get_voltage_sel,
 	.set_voltage_sel = tps65132_regulator_set_voltage_sel,
 	.set_active_discharge = regulator_set_active_discharge_regmap,
 };
